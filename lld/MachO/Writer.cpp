@@ -25,6 +25,7 @@
 
 #include "lld/Common/Arrays.h"
 #include "lld/Common/CommonLinkerContext.h"
+#include "lld/Common/Filesystem.h"
 #include "lld/Common/Parallel.h"
 #include "llvm/BinaryFormat/MachO.h"
 #include "llvm/Config/llvm-config.h"
@@ -1320,9 +1321,15 @@ void Writer::assignAddresses(OutputSegment *seg) {
 }
 
 void Writer::openFile() {
+  unlinkAsync(config->outputFile);
+  // The output is built in memory and written out with one write() call at
+  // the end, like ld64 does, rather than in a memory-mapped file. Filling a
+  // mapped file from several threads at once spends a lot of time in page
+  // faults, and reading it back to compute the code signature is slow too.
   Expected<std::unique_ptr<FileOutputBuffer>> bufferOrErr =
       FileOutputBuffer::create(config->outputFile, fileOff,
-                               FileOutputBuffer::F_executable);
+                               FileOutputBuffer::F_executable |
+                                   FileOutputBuffer::F_in_memory);
 
   if (!bufferOrErr)
     fatal("failed to open " + config->outputFile + ": " +
