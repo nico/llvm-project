@@ -96,7 +96,10 @@ private:
   std::pair<Symbol *, bool> insert(StringRef name, const InputFile *file) {
     return insert(llvm::CachedHashStringRef(name), file);
   }
-  llvm::DenseMap<llvm::CachedHashStringRef, int> symMap;
+  // Maps a name to its symbol. Note this holds the Symbol * directly rather
+  // than an index into symVector, so that symVector is only an ordered list to
+  // iterate over and its order can be changed independently of the map.
+  llvm::DenseMap<llvm::CachedHashStringRef, Symbol *> symMap;
   std::vector<Symbol *> symVector;
 };
 
