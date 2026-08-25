@@ -102,10 +102,19 @@ Defined *SymbolTable::addDefined(CachedHashStringRef hashedName,
                                  uint64_t value, uint64_t size, bool isWeakDef,
                                  bool isPrivateExtern,
                                  bool isReferencedDynamically, bool noDeadStrip,
-                                 bool isWeakDefCanBeHidden, bool isCold) {
+                                 bool isWeakDefCanBeHidden, bool isCold,
+                                 Symbol *known) {
   StringRef name = hashedName.val();
   bool overridesWeakDef = false;
-  auto [s, wasInserted] = insert(hashedName, file);
+  Symbol *s;
+  bool wasInserted;
+  if (known) {
+    s = known;
+    s->isUsedInRegularObj |= !file || isa<ObjFile>(file);
+    wasInserted = false;
+  } else {
+    std::tie(s, wasInserted) = insert(hashedName, file);
+  }
 
   assert(!file || !isa<BitcodeFile>(file) || !isec);
 

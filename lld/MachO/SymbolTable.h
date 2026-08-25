@@ -36,11 +36,15 @@ class Undefined;
  */
 class SymbolTable {
 public:
+  // `known`, if given, is the symbol this name already maps to, saving a
+  // lookup. ObjFile::parseLazy() has looked up every name it defines, so
+  // parsing an archive member would otherwise hash them all a second time.
   Defined *addDefined(llvm::CachedHashStringRef name, InputFile *,
                       InputSection *, uint64_t value, uint64_t size,
                       bool isWeakDef, bool isPrivateExtern,
                       bool isReferencedDynamically, bool noDeadStrip,
-                      bool isWeakDefCanBeHidden, bool isCold = false);
+                      bool isWeakDefCanBeHidden, bool isCold = false,
+                      Symbol *known = nullptr);
   Defined *addDefined(StringRef name, InputFile *file, InputSection *isec,
                       uint64_t value, uint64_t size, bool isWeakDef,
                       bool isPrivateExtern, bool isReferencedDynamically,
