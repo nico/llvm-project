@@ -691,6 +691,7 @@ void macho::parseLCLinkerOption(
 }
 
 void macho::resolveLCLinkerOptions() {
+  parsePendingExtracts();
   while (!unprocessedLCLinkerOptions.empty()) {
     SmallVector<StringRef> LCLinkerOptions(unprocessedLCLinkerOptions);
     unprocessedLCLinkerOptions.clear();
@@ -744,6 +745,10 @@ void macho::resolveLCLinkerOptions() {
                          file.isReexport);
       checkAndCacheFramework(inputFile, file.path);
     }
+
+    // Parsing these can pull in more files and add more linker options, which
+    // the loop condition picks up.
+    parsePendingExtracts();
   }
 }
 
@@ -1661,9 +1666,12 @@ static void prepareObjCStubs() {
     // here: live stubs reference them later in ObjCStubsSection::addEntry(),
     // and adding them here would mark real dylib symbols referenced before dead
     // stripping.
-    if (needsEarlyUndefinedClassRef)
+    if (needsEarlyUndefinedClassRef) {
       classSym = symtab->addUndefined(names->classSymbolName, /*file=*/nullptr,
                                       /*isWeakRef=*/false);
+      // Parse the member this pulled in now, so that the loop sees its symbols.
+      parsePendingExtracts();
+    }
     in.objcStubs->recordClassSymbol(sym, classSym);
   }
 
@@ -2482,6 +2490,7 @@ bool link(ArrayRef<const char *> argsArr, llvm::raw_ostream &stdoutOS,
 
     initLLVM(); // must be run before any call to addFile()
     createFiles(args);
+    parsePendingExtracts();
 
     // Now that all dylibs have been loaded, search for those that should be
     // re-exported.
@@ -2526,6 +2535,7 @@ bool link(ArrayRef<const char *> argsArr, llvm::raw_ostream &stdoutOS,
     handleExplicitExports();
 
     bool didCompileBitcodeFiles = compileBitcodeFiles();
+    parsePendingExtracts();
 
     resolveLCLinkerOptions();
 
