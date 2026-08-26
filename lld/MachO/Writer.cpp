@@ -835,11 +835,21 @@ void Writer::scanRelocations() {
   };
   const bool emitChainedFixups = config->emitChainedFixups;
   const ArrayRef<RelocAttrs> targetRelocAttrs = target->relocAttrs;
+  // A stub or GOT entry is made once per symbol, on its first use in
+  // section order; every use after that is a no-op for the second pass, and
+  // most uses are repeats. Skip the repeats within a chunk of sections at
+  // least. The first pass runs over chunks rather than sections for that.
   std::vector<std::vector<Pending>> pending(inputSections.size());
-  parallelFor(0, inputSections.size(), [&](size_t i) {
+  constexpr size_t chunkSize = 1024;
+  size_t numChunks = (inputSections.size() + chunkSize - 1) / chunkSize;
+  parallelFor(0, numChunks, [&](size_t c) {
+   DenseSet<const Symbol *> seenStub, seenGot, seenAuthGot;
+   for (size_t i = c * chunkSize,
+               e = std::min(inputSections.size(), (c + 1) * chunkSize);
+        i < e; ++i) {
     ConcatInputSection *isec = inputSections[i];
     if (isec->shouldOmitFromOutput())
-      return;
+      continue;
     std::vector<Pending> &out = pending[i];
     for (size_t ri = 0, n = isec->relocs.size(); ri < n; ++ri) {
       Relocation &r = isec->relocs[ri];
@@ -873,10 +883,11 @@ void Writer::scanRelocations() {
       // pass then calls for the relocations that need an entry.
       bool needsEntry = false;
       if (relocAttrs.hasAttr(RelocAttrBits::BRANCH))
-        needsEntry = needsBinding(sym);
+        needsEntry = needsBinding(sym) && seenStub.insert(sym).second;
       else if (relocAttrs.hasAttr(RelocAttrBits::GOT))
         needsEntry =
-            relocAttrs.hasAttr(RelocAttrBits::POINTER) || needsBinding(sym);
+            (relocAttrs.hasAttr(RelocAttrBits::POINTER) || needsBinding(sym)) &&
+            (usesAuthGot(*isec) ? seenAuthGot : seenGot).insert(sym).second;
       else if (relocAttrs.hasAttr(RelocAttrBits::UNSIGNED))
         needsEntry =
             relocAttrs.hasAttr(RelocAttrBits::AUTH) ||
@@ -884,6 +895,7 @@ void Writer::scanRelocations() {
       if (needsEntry)
         out.push_back({static_cast<uint32_t>(ri), Action::Prepare});
     }
+   }
   });
 
   // This can't use a for-each loop: It calls treatUndefinedSymbol(), which can
