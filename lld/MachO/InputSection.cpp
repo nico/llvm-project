@@ -410,9 +410,7 @@ uint64_t WordLiteralInputSection::getOffset(uint64_t off) const {
   }
 }
 
-bool macho::isCodeSection(SectionView sec) {
-  return sections::isCodeSection(sec->name, sec->segname, sec->flags);
-}
+bool macho::isCodeSection(SectionView sec) { return sec->isCode; }
 
 bool macho::isCfStringSection(SectionView sec) {
   return sec->name == section_names::cfString &&

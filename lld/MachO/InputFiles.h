@@ -10,6 +10,7 @@
 #define LLD_MACHO_INPUT_FILES_H
 
 #include "MachOStructs.h"
+#include "Sections.h"
 #include "Target.h"
 
 #include "lld/Common/DWARF.h"
@@ -73,12 +74,16 @@ public:
   StringRef segname;
   StringRef name;
   uint32_t flags;
+  // isCodeSection(), decided once: it compares the section and segment
+  // names, and it is asked about once per symbol in several passes.
+  bool isCode;
   uint64_t addr;
   Subsections subsections;
 
   Section(InputFile *file, StringRef segname, StringRef name, uint32_t flags,
           uint64_t addr)
-      : file(file), segname(segname), name(name), flags(flags), addr(addr) {}
+      : file(file), segname(segname), name(name), flags(flags),
+        isCode(sections::isCodeSection(name, segname, flags)), addr(addr) {}
   // Ensure pointers to Sections are never invalidated.
   Section(const Section &) = delete;
   Section &operator=(const Section &) = delete;
