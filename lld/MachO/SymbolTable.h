@@ -49,10 +49,10 @@ public:
                       uint64_t value, uint64_t size, bool isWeakDef,
                       bool isPrivateExtern, bool isReferencedDynamically,
                       bool noDeadStrip, bool isWeakDefCanBeHidden,
-                      bool isCold = false) {
+                      bool isCold = false, Symbol *known = nullptr) {
     return addDefined(llvm::CachedHashStringRef(name), file, isec, value, size,
                       isWeakDef, isPrivateExtern, isReferencedDynamically,
-                      noDeadStrip, isWeakDefCanBeHidden, isCold);
+                      noDeadStrip, isWeakDefCanBeHidden, isCold, known);
   }
 
   Defined *aliasDefined(Defined *src, StringRef target, InputFile *newFile,
