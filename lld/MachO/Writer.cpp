@@ -768,55 +768,150 @@ static void prepareSymbolRelocation(Symbol *sym, const InputSection *isec,
   }
 }
 
+// Everything scanRelocations() does for one relocation to a symbol.
+static void scanSymbolRelocation(ConcatInputSection *isec, Relocation &r) {
+  auto *sym = cast<Symbol *>(r.referent);
+  if (auto *undefined = dyn_cast<Undefined>(sym))
+    treatUndefinedSymbol(*undefined, isec, r.offset);
+  // treatUndefinedSymbol() can replace sym with a DylibSymbol; re-check.
+  const RelocAttrs &relocAttrs = target->getRelocAttrs(r.type);
+  if (!isa<Undefined>(sym) &&
+      validateSymbolRelocation(sym, isec, r, relocAttrs))
+    prepareSymbolRelocation(sym, isec, r, relocAttrs);
+}
+
+// Everything scanRelocations() does for one section.
+static void scanRelocationsOf(ConcatInputSection *isec) {
+  for (auto it = isec->relocs.begin(); it != isec->relocs.end(); ++it) {
+    Relocation &r = *it;
+
+    // Canonicalize the referent so that later accesses in Writer won't
+    // have to worry about it.
+    if (auto *referentIsec = dyn_cast_if_present<InputSection *>(r.referent))
+      r.referent = referentIsec->canonical();
+
+    if (target->hasAttr(r.type, RelocAttrBits::SUBTRAHEND)) {
+      // Skip over the following UNSIGNED relocation -- it's just there as the
+      // minuend, and doesn't have the usual UNSIGNED semantics. We don't want
+      // to emit rebase opcodes for it.
+      ++it;
+      // Canonicalize the referent so that later accesses in Writer won't
+      // have to worry about it.
+      if (auto *referentIsec =
+              dyn_cast_if_present<InputSection *>(it->referent))
+        it->referent = referentIsec->canonical();
+      continue;
+    }
+    if (isa<Symbol *>(r.referent)) {
+      scanSymbolRelocation(isec, r);
+    } else {
+      if (!r.pcrel) {
+        if (config->emitChainedFixups)
+          in.chainedFixups->addRebase(isec, r.offset);
+        else
+          in.rebase->addEntry(isec, r.offset);
+      }
+    }
+  }
+}
+
 void Writer::scanRelocations() {
   TimeTraceScope timeScope("Scan relocations");
 
+  // Most relocations need nothing here beyond having their referent
+  // canonicalized: branches and page references to defined symbols. For the
+  // rest, the order matters: the order in which GOT and stub entries are added
+  // decides their index, and the binding opcodes follow the order the
+  // bindings were added in. So first work out, per section and in parallel,
+  // which relocations need what, and then do that one section after another,
+  // in order. Relocations to undefined symbols, and invalid ones, take the
+  // full path (diagnostics, -undefined dynamic_lookup) in that second pass.
+  enum class Action : uint8_t { Full, Rebase, Prepare };
+  struct Pending {
+    uint32_t relocIdx;
+    Action action;
+  };
   const bool emitChainedFixups = config->emitChainedFixups;
   const ArrayRef<RelocAttrs> targetRelocAttrs = target->relocAttrs;
-  // This can't use a for-each loop: It calls treatUndefinedSymbol(), which can
-  // add to inputSections, which invalidates inputSections's iterators.
-  for (size_t i = 0; i < inputSections.size(); ++i) {
+  std::vector<std::vector<Pending>> pending(inputSections.size());
+  parallelFor(0, inputSections.size(), [&](size_t i) {
     ConcatInputSection *isec = inputSections[i];
-
     if (isec->shouldOmitFromOutput())
-      continue;
-
-    for (auto it = isec->relocs.begin(); it != isec->relocs.end(); ++it) {
-      Relocation &r = *it;
+      return;
+    std::vector<Pending> &out = pending[i];
+    for (size_t ri = 0, n = isec->relocs.size(); ri < n; ++ri) {
+      Relocation &r = isec->relocs[ri];
       const RelocAttrs &relocAttrs =
           TargetInfo::getRelocAttrs(targetRelocAttrs, r.type);
-
+      if (auto *referentIsec = dyn_cast_if_present<InputSection *>(r.referent))
+        r.referent = referentIsec->canonical();
       if (relocAttrs.hasAttr(RelocAttrBits::SUBTRAHEND)) {
-        // Skip over the following UNSIGNED relocation -- it's just there as the
-        // minuend, and doesn't have the usual UNSIGNED semantics. We don't want
-        // to emit rebase opcodes for it.
-        ++it;
-        // Canonicalize the referent so that later accesses in Writer won't
-        // have to worry about it.
+        // See scanRelocationsOf().
+        ++ri;
+        Relocation &minuend = isec->relocs[ri];
         if (auto *referentIsec =
-                dyn_cast_if_present<InputSection *>(it->referent))
-          it->referent = referentIsec->canonical();
+                dyn_cast_if_present<InputSection *>(minuend.referent))
+          minuend.referent = referentIsec->canonical();
         continue;
       }
+      auto *sym = dyn_cast_if_present<Symbol *>(r.referent);
+      if (!sym) {
+        if (!r.pcrel)
+          out.push_back({static_cast<uint32_t>(ri), Action::Rebase});
+        continue;
+      }
+      // validateSymbolRelocation() only ever rejects relocations that involve
+      // thread-locals.
+      if (isa<Undefined>(sym) || !sym->isLive() ||
+          relocAttrs.hasAttr(RelocAttrBits::TLV) || sym->isTlv()) {
+        out.push_back({static_cast<uint32_t>(ri), Action::Full});
+        continue;
+      }
+      // Mirrors the conditions in prepareSymbolRelocation(), which the second
+      // pass then calls for the relocations that need an entry.
+      bool needsEntry = false;
+      if (relocAttrs.hasAttr(RelocAttrBits::BRANCH))
+        needsEntry = needsBinding(sym);
+      else if (relocAttrs.hasAttr(RelocAttrBits::GOT))
+        needsEntry =
+            relocAttrs.hasAttr(RelocAttrBits::POINTER) || needsBinding(sym);
+      else if (relocAttrs.hasAttr(RelocAttrBits::UNSIGNED))
+        needsEntry =
+            relocAttrs.hasAttr(RelocAttrBits::AUTH) ||
+            !(isThreadLocalVariables(isec->getFlags()) && isa<Defined>(sym));
+      if (needsEntry)
+        out.push_back({static_cast<uint32_t>(ri), Action::Prepare});
+    }
+  });
 
-      if (auto *sym = dyn_cast_if_present<Symbol *>(r.referent)) {
-        if (auto *undefined = dyn_cast<Undefined>(sym))
-          treatUndefinedSymbol(*undefined, isec, r.offset);
-        // treatUndefinedSymbol() can replace sym with a DylibSymbol; re-check.
-        if (!isa<Undefined>(sym) &&
-            validateSymbolRelocation(sym, isec, r, relocAttrs))
-          prepareSymbolRelocation(sym, isec, r, relocAttrs);
-      } else {
-        // Canonicalize the referent so that later accesses in Writer won't
-        // have to worry about it.
-        if (auto *referentIsec = cast_if_present<InputSection *>(r.referent))
-          r.referent = referentIsec->canonical();
-        if (!r.pcrel) {
-          if (emitChainedFixups)
-            in.chainedFixups->addRebase(isec, r.offset);
-          else
-            in.rebase->addEntry(isec, r.offset);
-        }
+  // This can't use a for-each loop: It calls treatUndefinedSymbol(), which can
+  // add to inputSections, which invalidates inputSections's iterators. The
+  // sections added that way get the full treatment.
+  for (size_t i = 0; i < inputSections.size(); ++i) {
+    ConcatInputSection *isec = inputSections[i];
+    if (isec->shouldOmitFromOutput())
+      continue;
+    if (i >= pending.size()) {
+      scanRelocationsOf(isec);
+      continue;
+    }
+    for (const Pending &p : pending[i]) {
+      Relocation &r = isec->relocs[p.relocIdx];
+      switch (p.action) {
+      case Action::Full:
+        scanSymbolRelocation(isec, r);
+        break;
+      case Action::Rebase:
+        if (emitChainedFixups)
+          in.chainedFixups->addRebase(isec, r.offset);
+        else
+          in.rebase->addEntry(isec, r.offset);
+        break;
+      case Action::Prepare:
+        prepareSymbolRelocation(
+            cast<Symbol *>(r.referent), isec, r,
+            TargetInfo::getRelocAttrs(targetRelocAttrs, r.type));
+        break;
       }
     }
   }
