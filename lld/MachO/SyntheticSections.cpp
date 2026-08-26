@@ -2798,6 +2798,12 @@ bool ObjCMethListSection::isMethodList(const ConcatInputSection *isec) {
                                objc::symbol_names::categoryClassMethods};
   if (!isec)
     return false;
+  // Method lists are data. Most sections are code; ruling those out first
+  // keeps this from touching their symbols. (Not by section name: clang puts
+  // method lists in __objc_const, but Swift uses __objc_data, and category
+  // merging makes its lists in whichever section its first input used.)
+  if (isCodeSection(*isec))
+    return false;
   for (const Symbol *sym : isec->symbols) {
     auto *def = dyn_cast_or_null<Defined>(sym);
     if (!def)
