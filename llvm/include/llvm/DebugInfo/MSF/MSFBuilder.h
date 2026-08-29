@@ -185,6 +185,7 @@ private:
   // Grow to the requested size and leave at least MinNewFreeBlocks newly free.
   Error growFreeBlocks(uint64_t MinBlockCount, uint32_t MinNewFreeBlocks = 0);
   Error allocateBlocks(uint32_t NumBlocks, MutableArrayRef<uint32_t> Blocks);
+  void freeBlock(uint32_t Block);
   uint32_t computeDirectoryByteSize() const;
 
   using BlockList = std::vector<uint32_t>;
@@ -197,6 +198,8 @@ private:
   uint32_t BlockSize;
   uint32_t BlockMapAddr;
   BitVector FreeBlocks;
+  // No block below this one is free (see allocateBlocks()).
+  uint32_t FirstFreeBlock = 0;
   std::vector<uint32_t> DirectoryBlocks;
   std::vector<std::pair<uint32_t, BlockList>> StreamData;
 };
