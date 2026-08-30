@@ -28,9 +28,9 @@ FIXUP-NEXT: {{[0-9A-F]+}} | .test | 00001014 | .text | ARM64_ADDR32NB | 0x8000 |
 CHECK:                             Streams
 CHECK-NEXT: ============================================================
 CHECK:        Stream 10 ( 104 bytes): [Module "Import:test.dll"]
-CHECK-NEXT:              Blocks: [9]
-CHECK-NEXT:   Stream 11 ({{[ 0-9]+}} bytes): [Module "* Linker *"]
 CHECK-NEXT:              Blocks: [10]
+CHECK-NEXT:   Stream 11 ({{[ 0-9]+}} bytes): [Module "* Linker *"]
+CHECK-NEXT:              Blocks: [11]
 
 CHECK:                             Module Stats
 CHECK-NEXT: ============================================================
