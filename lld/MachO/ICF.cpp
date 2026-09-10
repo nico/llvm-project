@@ -37,11 +37,15 @@ public:
 
   using EqualsFn = bool (ICF::*)(const ConcatInputSection *,
                                  const ConcatInputSection *);
-  void segregate(size_t begin, size_t end, EqualsFn);
+  // A class with more than one section: a range of `icfInputs`.
+  using Range = std::pair<uint32_t, uint32_t>;
+  void segregate(size_t begin, size_t end, EqualsFn, std::vector<Range> &out,
+                 std::vector<ConcatInputSection *> &alone);
+  void segregateAll(EqualsFn);
+  std::vector<size_t> rangeBlocks() const;
   size_t findBoundary(size_t begin, size_t end);
   void forEachClassRange(size_t begin, size_t end,
                          llvm::function_ref<void(size_t, size_t)> func);
-  void forEachClass(llvm::function_ref<void(size_t, size_t)> func);
 
   bool equalsConstant(const ConcatInputSection *ia,
                       const ConcatInputSection *ib);
@@ -52,6 +56,9 @@ public:
   // ICF needs a copy of the inputs vector because its equivalence-class
   // segregation algorithm destroys the proper sequence.
   std::vector<ConcatInputSection *> icfInputs;
+  // The classes of the current partition that could still split (a section
+  // alone in its class stays so): only those are looked at in an iteration.
+  std::vector<Range> ranges;
 
   unsigned icfPass = 0;
   std::atomic<bool> icfRepeat{false};
@@ -407,33 +414,43 @@ void ICF::applySafeThunksToRange(size_t begin, size_t end) {
   }
 }
 
-// Split icfInputs into shards, then parallelize invocation of FUNC on subranges
-// with matching equivalence class
-void ICF::forEachClass(llvm::function_ref<void(size_t, size_t)> func) {
-  // Only use threads when the benefits outweigh the overhead.
-  const size_t threadingThreshold = 1024;
-  if (icfInputs.size() < threadingThreshold) {
-    forEachClassRange(0, icfInputs.size(), func);
-    ++icfPass;
-    return;
-  }
-
-  // Shard into non-overlapping intervals, and call FUNC in parallel.  The
-  // sharding must be completed before any calls to FUNC are made so that FUNC
-  // can modify the InputSection in its shard without causing data races.
-  const size_t shards = 256;
-  size_t step = icfInputs.size() / shards;
-  size_t boundaries[shards + 1];
-  boundaries[0] = 0;
-  boundaries[shards] = icfInputs.size();
-  parallelFor(1, shards, [&](size_t i) {
-    boundaries[i] = findBoundary((i - 1) * step, icfInputs.size());
-  });
-  parallelFor(1, shards + 1, [&](size_t i) {
-    if (boundaries[i - 1] < boundaries[i]) {
-      forEachClassRange(boundaries[i - 1], boundaries[i], func);
+// Blocks of `ranges` of about the same number of sections, for working on
+// the classes in parallel: the starts of the blocks, and the end.
+std::vector<size_t> ICF::rangeBlocks() const {
+  std::vector<size_t> starts{0};
+  size_t total = 0;
+  for (const Range &r : ranges)
+    total += r.second - r.first;
+  size_t perBlock = std::max<size_t>(total / 256, 1024);
+  for (size_t i = 0, sum = 0; i < ranges.size(); ++i) {
+    sum += ranges[i].second - ranges[i].first;
+    if (sum >= perBlock) {
+      starts.push_back(i + 1);
+      sum = 0;
     }
+  }
+  if (starts.back() != ranges.size())
+    starts.push_back(ranges.size());
+  return starts;
+}
+
+// One iteration over the classes that could still split.
+void ICF::segregateAll(EqualsFn equals) {
+  std::vector<size_t> blocks = rangeBlocks();
+  std::vector<std::vector<Range>> out(blocks.size() - 1);
+  std::vector<std::vector<ConcatInputSection *>> alone(blocks.size() - 1);
+  parallelFor(0, blocks.size() - 1, [&](size_t b) {
+    for (size_t i = blocks[b]; i < blocks[b + 1]; ++i)
+      segregate(ranges[i].first, ranges[i].second, equals, out[b], alone[b]);
   });
+  // The sections now alone in their class keep it in both tables.
+  parallelForEach(alone, [&](std::vector<ConcatInputSection *> &v) {
+    for (ConcatInputSection *isec : v)
+      isec->icfEqClass[icfPass % 2] = isec->icfEqClass[(icfPass + 1) % 2];
+  });
+  ranges.clear();
+  for (std::vector<Range> &v : out)
+    llvm::append_range(ranges, v);
   ++icfPass;
 }
 
@@ -485,16 +502,44 @@ void ICF::run() {
   for (uint64_t k : keys)
     sorted.push_back(icfInputs[k & ((1u << 31) - 1)]);
   icfInputs = std::move(sorted);
-  forEachClass([&](size_t begin, size_t end) {
-    segregate(begin, end, &ICF::equalsConstant);
-  });
+
+  {
+    // The groups with more than one section (same class: the high half of
+    // the key) are the classes to look at; a section alone in its group is
+    // final and gets its class in both tables. Shard the groups, each shard
+    // starting at a group boundary.
+    auto classOf = [&](size_t i) { return keys[i] >> 32; };
+    const size_t numShards = std::min<size_t>(256, keys.size() / 1024 + 1);
+    std::vector<size_t> bounds(numShards + 1, keys.size());
+    bounds[0] = 0;
+    parallelFor(1, numShards, [&](size_t s) {
+      size_t i = keys.size() * s / numShards;
+      while (i < keys.size() && classOf(i) == classOf(i - 1))
+        ++i;
+      bounds[s] = i;
+    });
+    std::vector<std::vector<Range>> found(numShards);
+    parallelFor(0, numShards, [&](size_t s) {
+      for (size_t i = bounds[s], end = bounds[s + 1]; i < end;) {
+        size_t j = i + 1;
+        while (j < end && classOf(j) == classOf(i))
+          ++j;
+        if (j - i == 1)
+          icfInputs[i]->icfEqClass[1] = icfInputs[i]->icfEqClass[0];
+        else
+          found[s].push_back({i, j});
+        i = j;
+      }
+    });
+    for (std::vector<Range> &v : found)
+      llvm::append_range(ranges, v);
+  }
+  segregateAll(&ICF::equalsConstant);
 
   // Split equivalence groups by comparing relocations until convergence
   do {
     icfRepeat = false;
-    forEachClass([&](size_t begin, size_t end) {
-      segregate(begin, end, &ICF::equalsVariable);
-    });
+    segregateAll(&ICF::equalsVariable);
   } while (icfRepeat);
   log("ICF needed " + Twine(icfPass) + " iterations");
   if (verboseDiagnostics) {
@@ -511,35 +556,44 @@ void ICF::run() {
     });
 
   // Fold sections within equivalence classes
-  forEachClass([&](size_t begin, size_t end) {
-    if (end - begin < 2)
-      return;
-    // For ICF level safe_thunks, replace keepUnique function bodies with
-    // thunks. For all other ICF levels, directly merge the functions.
-
-    ConcatInputSection *beginIsec = icfInputs[begin];
-    for (size_t i = begin + 1; i < end; ++i) {
-      // Skip keepUnique inputs when using safe_thunks (already handled above)
-      if (useSafeThunks && isCodeSection(*beginIsec) &&
-          icfInputs[i]->keepUnique) {
-        // Assert keepUnique sections are either small or replaced with thunks.
-        assert(!icfInputs[i]->live ||
-               icfInputs[i]->data.size() <= target->getICFSafeThunkSize());
-        assert(!icfInputs[i]->replacement ||
-               icfInputs[i]->replacement->data.size() ==
-                   target->getICFSafeThunkSize());
-        continue;
+  std::vector<size_t> blocks = rangeBlocks();
+  parallelFor(0, blocks.size() - 1, [&](size_t b) {
+    for (size_t r = blocks[b]; r < blocks[b + 1]; ++r) {
+      auto [begin, end] = ranges[r];
+      // For ICF level safe_thunks, replace keepUnique function bodies with
+      // thunks. For all other ICF levels, directly merge the functions.
+      ConcatInputSection *beginIsec = icfInputs[begin];
+      for (size_t i = begin + 1; i < end; ++i) {
+        // Skip keepUnique inputs when using safe_thunks (already handled
+        // above)
+        if (useSafeThunks && isCodeSection(*beginIsec) &&
+            icfInputs[i]->keepUnique) {
+          // Assert keepUnique sections are either small or replaced with
+          // thunks.
+          assert(!icfInputs[i]->live ||
+                 icfInputs[i]->data.size() <= target->getICFSafeThunkSize());
+          assert(!icfInputs[i]->replacement ||
+                 icfInputs[i]->replacement->data.size() ==
+                     target->getICFSafeThunkSize());
+          continue;
+        }
+        beginIsec->foldIdentical(icfInputs[i]);
+        // Make sure we don't fold hot code into cold regions.
+        if (!icfInputs[i]->isCold)
+          beginIsec->isCold = false;
       }
-      beginIsec->foldIdentical(icfInputs[i]);
-      // Make sure we don't fold hot code into cold regions.
-      if (!icfInputs[i]->isCold)
-        beginIsec->isCold = false;
     }
   });
 }
 
-// Split an equivalence class into smaller classes.
-void ICF::segregate(size_t begin, size_t end, EqualsFn equals) {
+// Split an equivalence class into smaller classes. The classes that came
+// out with more than one section go to `out`; a section alone in its class
+// goes to `alone`: it is never looked at again, so its class is copied into
+// the other table once this iteration is over (not now: the other threads
+// read that table).
+void ICF::segregate(size_t begin, size_t end, EqualsFn equals,
+                    std::vector<Range> &out,
+                    std::vector<ConcatInputSection *> &alone) {
   while (begin < end) {
     // Divide [begin, end) into two. Let mid be the start index of the
     // second group.
@@ -554,6 +608,10 @@ void ICF::segregate(size_t begin, size_t end, EqualsFn equals) {
     // equivalence class ID because every group ends with a unique index.
     for (size_t i = begin; i < mid; ++i)
       icfInputs[i]->icfEqClass[(icfPass + 1) % 2] = mid;
+    if (mid - begin == 1)
+      alone.push_back(icfInputs[begin]);
+    else
+      out.push_back({begin, mid});
 
     // If we created a group, we need to iterate the main loop again.
     if (mid != end)
