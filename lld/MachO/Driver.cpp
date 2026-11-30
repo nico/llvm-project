@@ -425,6 +425,7 @@ static InputFile *processFile(std::optional<MemoryBufferRef> buffer,
     parsePendingObjects();
   switch (magic) {
   case file_magic::archive: {
+    TimeTraceScope timeScope("Load archive", path);
     bool isCommandLineLoad = loadType != LoadType::LCLinkerOption;
     // Avoid loading archives twice. If the archives are being force-loaded,
     // loading them twice would create duplicate symbol errors. In the
