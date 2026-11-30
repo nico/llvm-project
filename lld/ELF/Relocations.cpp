@@ -1189,26 +1189,37 @@ void elf::scanRelocations(Ctx &ctx) {
   // MIPS modifies MipsGotSection during relocation scanning, which is not
   // suitable for parallelism.
   size_t numWorkers = ctx.arg.emachine == EM_MIPS ? 1 : ctx.arg.threadCount;
-  // Item 0 scans special sections (claimed first since .eh_frame is large)
-  // while item i scans ctx.objectFiles[i - 1].
+  ArrayRef<EhInputSection *> ehSections =
+      ctx.in.ehFrame ? ArrayRef(ctx.in.ehFrame->sections)
+                     : ArrayRef<EhInputSection *>();
+  ARMExidxSyntheticSection *armExidx = ctx.in.armExidx.get();
+  ArrayRef<InputSection *> exidxSections =
+      (armExidx && armExidx->isLive()) ? ArrayRef(armExidx->exidxSections)
+                                       : ArrayRef<InputSection *>();
+  size_t numEh = ehSections.size();
+  size_t numObjs = ctx.objectFiles.size();
+  // Scan .eh_frame sections, object files, and ARM exidx sections in parallel
+  // across workers so large .eh_frame inputs do not serialize on a single core.
   parallelForSharded(
-      numWorkers, ctx.objectFiles.size() + 1, [&](size_t shard, size_t i) {
-        if (i != 0) {
-          for (InputSectionBase *s : ctx.objectFiles[i - 1]->getSections())
+      numWorkers, numEh + numObjs + exidxSections.size(),
+      [&](size_t shard, size_t i) {
+        if (i < numEh) {
+          RelocScan scanner(ctx, nullptr, shard);
+          scanner.scanEhSection(*ehSections[i]);
+          return;
+        }
+        i -= numEh;
+        if (i < numObjs) {
+          for (InputSectionBase *s : ctx.objectFiles[i]->getSections())
             if (s && s->kind() == SectionBase::Regular && s->isLive() &&
                 (s->flags & SHF_ALLOC) &&
                 !(s->type == SHT_ARM_EXIDX && ctx.arg.emachine == EM_ARM))
               ctx.target->scanSection(*s, shard);
           return;
         }
-        RelocScan scanner(ctx, nullptr, shard);
-        for (EhInputSection *sec : ctx.in.ehFrame->sections)
-          scanner.scanEhSection(*sec);
-        ARMExidxSyntheticSection *armExidx = ctx.in.armExidx.get();
-        if (armExidx && armExidx->isLive())
-          for (InputSection *sec : armExidx->exidxSections)
-            if (sec->isLive())
-              ctx.target->scanSection(*sec, shard);
+        InputSection *sec = exidxSections[i - numObjs];
+        if (sec->isLive())
+          ctx.target->scanSection(*sec, shard);
       });
 }
 
@@ -1412,13 +1423,46 @@ void elf::postScanRelocations(Ctx &ctx) {
   }
 
   assert(ctx.symAux.size() == 1);
-  for (Symbol *sym : ctx.symtab->getSymbols())
-    fn(*sym);
+  // Almost all global and local symbols have no dynamic relocations, ifunc, or
+  // memtag state. Filter in parallel and process matches serially in input
+  // order to keep GOT/PLT/auxIdx assignment deterministic.
+  auto needsPostScan = [](const Symbol &sym) {
+    return sym.needsDynReloc() || sym.isGnuIFunc() || sym.isTagged();
+  };
+
+  ArrayRef<Symbol *> globals = ctx.symtab->getSymbols();
+  constexpr size_t symChunk = 4096;
+  size_t numGlobalChunks = divideCeil(globals.size(), symChunk);
+  SmallVector<SmallVector<Symbol *, 0>, 0> globalMatches(numGlobalChunks);
+  parallelFor(0, numGlobalChunks, [&](size_t c) {
+    size_t begin = c * symChunk;
+    size_t end = std::min(begin + symChunk, globals.size());
+    auto &out = globalMatches[c];
+    for (size_t i = begin; i != end; ++i)
+      if (needsPostScan(*globals[i]))
+        out.push_back(globals[i]);
+  });
 
   // Local symbols may need the aforementioned non-preemptible ifunc and GOT
   // handling. They don't need regular PLT.
-  for (ELFFileBase *file : ctx.objectFiles)
-    for (Symbol *sym : file->getLocalSymbols())
+  constexpr size_t fileChunk = 64;
+  size_t numFileChunks = divideCeil(ctx.objectFiles.size(), fileChunk);
+  SmallVector<SmallVector<Symbol *, 0>, 0> localMatches(numFileChunks);
+  parallelFor(0, numFileChunks, [&](size_t c) {
+    size_t begin = c * fileChunk;
+    size_t end = std::min(begin + fileChunk, ctx.objectFiles.size());
+    auto &out = localMatches[c];
+    for (size_t i = begin; i != end; ++i)
+      for (Symbol *sym : ctx.objectFiles[i]->getLocalSymbols())
+        if (needsPostScan(*sym))
+          out.push_back(sym);
+  });
+
+  for (auto &matches : globalMatches)
+    for (Symbol *sym : matches)
+      fn(*sym);
+  for (auto &matches : localMatches)
+    for (Symbol *sym : matches)
       fn(*sym);
 
   if (needsTlsIe)
