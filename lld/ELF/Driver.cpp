@@ -192,35 +192,22 @@ static std::tuple<ELFKind, uint16_t, uint8_t> parseEmulation(Ctx &ctx,
   return std::make_tuple(ret.first, ret.second, osabi);
 }
 
-// Returns slices of MB by parsing MB as an archive file.
+// Returns slices of MB by parsing MB as a non-thin archive file.
 // Each slice consists of a member file in the archive.
-std::vector<std::pair<MemoryBufferRef, uint64_t>> static getArchiveMembers(
-    Ctx &ctx, LoadJob &job) {
-  MemoryBufferRef mb = job.mbref;
-  std::unique_ptr<Archive> file =
-      CHECK(Archive::create(mb),
-            mb.getBufferIdentifier() + ": failed to parse archive");
-
+static std::vector<std::pair<MemoryBufferRef, uint64_t>>
+getRegularArchiveMembers(Ctx &ctx, const Archive &file, MemoryBufferRef mb) {
   std::vector<std::pair<MemoryBufferRef, uint64_t>> v;
   Error err = Error::success();
-  bool addToTar = file->isThin() && ctx.tar;
-  for (const Archive::Child &c : file->children(err)) {
+  for (const Archive::Child &c : file.children(err)) {
     MemoryBufferRef mbref =
         CHECK(c.getMemoryBufferRef(),
               mb.getBufferIdentifier() +
                   ": could not get the buffer for a child of the archive");
-    if (addToTar)
-      job.tarEntries.emplace_back(relativeToRoot(check(c.getFullName())),
-                                  mbref.getBuffer());
     v.push_back(std::make_pair(mbref, c.getChildOffset()));
   }
   if (err)
     Fatal(ctx) << mb.getBufferIdentifier()
                << ": Archive::children failed: " << std::move(err);
-
-  // Take ownership of memory buffers created for members of thin archives.
-  job.thinBufs = file->takeThinBuffers();
-
   return v;
 }
 
@@ -2122,6 +2109,13 @@ void LinkerDriver::loadFiles() {
     return createObjFile(ctx, mb, arPath, lazy);
   };
 
+  struct ThinMemberDesc {
+    StringRef name;
+    std::string fullPath;
+    uint64_t offset;
+  };
+  SmallVector<SmallVector<ThinMemberDesc, 0>, 0> thinMembers(jobs.size());
+
   auto processJob = [&](size_t i) {
     LoadJob &job = jobs[i];
     auto mbOrErr =
@@ -2178,7 +2172,36 @@ void LinkerDriver::loadFiles() {
       // of symbols in the member symbol tables. All files within the
       // archive share the same group ID to allow mutual references for
       // --warn-backrefs.
-      auto members = getArchiveMembers(ctx, job);
+      std::unique_ptr<Archive> file =
+          CHECK(Archive::create(job.mbref),
+                job.mbref.getBufferIdentifier() + ": failed to parse archive");
+      if (file->isThin()) {
+        // Record thin archive member paths without opening them yet so all
+        // members across all thin archives can be opened in parallel.
+        StringRef parentDir = path::parent_path(job.mbref.getBufferIdentifier());
+        Error err = Error::success();
+        for (const Archive::Child &c : file->children(err)) {
+          StringRef name = CHECK(
+              c.getName(),
+              job.mbref.getBufferIdentifier() +
+                  ": could not get the buffer for a child of the archive");
+          std::string fullPath;
+          if (path::is_absolute(name)) {
+            fullPath = std::string(name);
+          } else {
+            SmallString<128> p(parentDir);
+            path::append(p, name);
+            fullPath = std::string(p);
+          }
+          thinMembers[i].push_back({name, std::move(fullPath),
+                                    c.getChildOffset()});
+        }
+        if (err)
+          Fatal(ctx) << job.mbref.getBufferIdentifier()
+                     << ": Archive::children failed: " << std::move(err);
+        break;
+      }
+      auto members = getRegularArchiveMembers(ctx, *file, job.mbref);
       job.out.reserve(members.size());
       bool lazy = !job.inWholeArchive;
       for (const auto &[mb, offset] : members) {
@@ -2219,6 +2242,66 @@ void LinkerDriver::loadFiles() {
   } else {
     llvm::TimeTraceScope timeScope("Parallel load");
     parallelFor(0, jobs.size(), processJob);
+  }
+
+  size_t totalThinMembers = 0;
+  for (const auto &v : thinMembers)
+    totalThinMembers += v.size();
+  if (totalThinMembers > 0) {
+    struct FlatThinMember {
+      size_t jobIdx;
+      size_t memberIdx;
+    };
+    SmallVector<FlatThinMember, 0> flatThin;
+    flatThin.reserve(totalThinMembers);
+    bool addToTar = ctx.tar != nullptr;
+    for (size_t i = 0, e = jobs.size(); i != e; ++i) {
+      size_t n = thinMembers[i].size();
+      if (n == 0)
+        continue;
+      jobs[i].out.resize(n);
+      jobs[i].thinBufs.resize(n);
+      if (addToTar)
+        jobs[i].tarEntries.resize(n);
+      for (size_t m = 0; m != n; ++m)
+        flatThin.push_back({i, m});
+    }
+
+    auto processThin = [&](size_t idx) {
+      auto [jobIdx, memberIdx] = flatThin[idx];
+      LoadJob &job = jobs[jobIdx];
+      const ThinMemberDesc &desc = thinMembers[jobIdx][memberIdx];
+      auto mbOrErr =
+          MemoryBuffer::getFile(desc.fullPath, /*IsText=*/false,
+                                /*RequiresNullTerminator=*/false);
+      if (auto ec = mbOrErr.getError()) {
+        Fatal(ctx) << job.mbref.getBufferIdentifier()
+                   << ": could not get the buffer for a child of the archive: '"
+                   << desc.name << "': " << ec.message();
+        return;
+      }
+      job.thinBufs[memberIdx] = std::move(*mbOrErr);
+      MemoryBufferRef mbref(job.thinBufs[memberIdx]->getBuffer(), desc.name);
+      if (addToTar)
+        job.tarEntries[memberIdx] = {relativeToRoot(desc.fullPath),
+                                     mbref.getBuffer()};
+      auto mm = identify_magic(mbref.getBuffer());
+      if (mm == file_magic::elf_relocatable || mm == file_magic::bitcode ||
+          job.inWholeArchive)
+        job.out[memberIdx] =
+            makeFile(mbref, mm, job.path, desc.offset, !job.inWholeArchive);
+      else
+        Warn(ctx) << job.path << ": archive member '"
+                  << mbref.getBufferIdentifier()
+                  << "' is neither ET_REL nor LLVM bitcode";
+    };
+
+    if (flatThin.size() == 1) {
+      processThin(0);
+    } else {
+      llvm::TimeTraceScope timeScope("Parallel load thin archive members");
+      parallelFor(0, flatThin.size(), processThin);
+    }
   }
 
   size_t numFiles = 0;
@@ -2279,13 +2362,17 @@ void LinkerDriver::loadFiles() {
     uint32_t gid = nextGroupId;
     if (!job.inGroup)
       ++nextGroupId;
-    for (auto &m : job.out)
+    unsigned validCount = 0;
+    for (auto &m : job.out) {
+      if (!m)
+        continue;
       m->groupId = gid;
+      files.push_back(std::move(m));
+      ++validCount;
+    }
 
     if (job.kind == LoadJob::Archive)
-      archiveFiles.emplace_back(job.path, (unsigned)job.out.size());
-    files.append(std::make_move_iterator(job.out.begin()),
-                 std::make_move_iterator(job.out.end()));
+      archiveFiles.emplace_back(job.path, validCount);
     ctx.memoryBuffers.append(std::make_move_iterator(job.thinBufs.begin()),
                              std::make_move_iterator(job.thinBufs.end()));
   }
