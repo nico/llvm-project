@@ -354,11 +354,195 @@ template <class ELFT> static void markUsedSymbols(InputSectionBase &sec) {
     mark(rel);
 }
 
+static void markMergePieceAtomic(MergeInputSection *ms, uint64_t offset) {
+  auto &piece = ms->getSectionPiece(offset);
+  auto &word = utils::atomicRef(*(&piece.inputOff + 1));
+  constexpr uint32_t liveBit = sys::IsBigEndianHost ? (1U << 31) : 1U;
+  if (!(word.load(std::memory_order_relaxed) & liveBit))
+    word.fetch_or(liveBit, std::memory_order_relaxed);
+}
+
 // This is the main function of the garbage collector.
 // Starting from GC-root sections, this function visits all reachable
 // sections to set their "Live" bits.
 template <class ELFT, bool TrackWhyLive>
 void MarkLive<ELFT, TrackWhyLive>::run() {
+  if constexpr (!TrackWhyLive) {
+    auto enqueueAtomic = [](InputSectionBase *sec, uint64_t offset,
+                            SmallVectorImpl<InputSection *> &localQueue) {
+      if (auto *ms = dyn_cast<MergeInputSection>(sec))
+        markMergePieceAtomic(ms, offset);
+      auto &part = utils::atomicRef(sec->partition);
+      if (part.load(std::memory_order_relaxed) != 0 ||
+          part.exchange(1, std::memory_order_relaxed) != 0)
+        return;
+      if (auto *s = dyn_cast<InputSection>(sec))
+        localQueue.push_back(s);
+    };
+
+    // 1. Scan root symbols in parallel.
+    ArrayRef<Symbol *> syms = ctx.symtab->getSymbols();
+    constexpr size_t symChunk = 4096;
+    size_t numSymChunks = divideCeil(syms.size(), symChunk);
+    SmallVector<SmallVector<InputSection *, 0>, 0> symQueues(numSymChunks);
+    parallelFor(0, numSymChunks, [&](size_t c) {
+      size_t begin = c * symChunk;
+      size_t end = std::min(begin + symChunk, syms.size());
+      auto &localQueue = symQueues[c];
+      for (size_t i = begin; i != end; ++i) {
+        Symbol *sym = syms[i];
+        if (sym->isDynDbgRef) {
+          sym->setFlags(USED);
+          if (auto *d = dyn_cast<Defined>(sym))
+            if (auto *isec = dyn_cast_or_null<InputSectionBase>(d->section))
+              enqueueAtomic(isec, d->value, localQueue);
+          continue;
+        }
+        if (sym->isExported) {
+          if (auto *d = dyn_cast<Defined>(sym))
+            if (auto *isec = dyn_cast_or_null<InputSectionBase>(d->section))
+              enqueueAtomic(isec, d->value, localQueue);
+        }
+      }
+    });
+    for (auto &q : symQueues)
+      queue.append(q);
+
+    markSymbol(ctx.symtab->find(ctx.arg.entry), "entry point");
+    markSymbol(ctx.symtab->find(ctx.arg.init), "initializer function");
+    markSymbol(ctx.symtab->find(ctx.arg.fini), "finalizer function");
+    for (StringRef s : ctx.arg.undefined)
+      markSymbol(ctx.symtab->find(s), "undefined command line flag");
+    for (StringRef s : ctx.script->referencedSymbols)
+      markSymbol(ctx.symtab->find(s), "referenced by linker script");
+    for (auto &[_, entry] : ctx.symtab->cmseSymMap) {
+      markSymbol(entry.sym, "ARM CMSE symbol");
+      markSymbol(entry.acleSeSym, "ARM CMSE symbol");
+    }
+
+    // 2. Scan .eh_frame sections in parallel for personality functions and
+    // LSDAs.
+    constexpr size_t ehChunk = 64;
+    size_t numEhChunks = divideCeil(ctx.ehInputSections.size(), ehChunk);
+    SmallVector<SmallVector<InputSection *, 0>, 0> ehQueues(numEhChunks);
+    parallelFor(0, numEhChunks, [&](size_t c) {
+      size_t begin = c * ehChunk;
+      size_t end = std::min(begin + ehChunk, ctx.ehInputSections.size());
+      auto &localQueue = ehQueues[c];
+      auto resolveEhReloc = [&](const Relocation &rel, bool fromFDE) {
+        Symbol *sym = rel.sym;
+        if (!sym->hasFlag(USED))
+          sym->setFlags(USED);
+        auto *d = dyn_cast<Defined>(sym);
+        if (!d)
+          return;
+        auto *relSec = dyn_cast_or_null<InputSectionBase>(d->section);
+        if (!relSec)
+          return;
+        if (fromFDE && ((relSec->flags & (SHF_EXECINSTR | SHF_LINK_ORDER)) ||
+                        relSec->nextInSectionGroup))
+          return;
+        uint64_t offset = d->value;
+        if (d->isSection()) {
+          offset += rel.addend;
+          if (auto *ms = dyn_cast<MergeInputSection>(relSec);
+              ms && offset >= ms->content().size())
+            return;
+        }
+        enqueueAtomic(relSec, offset, localQueue);
+      };
+      for (size_t i = begin; i != end; ++i) {
+        EhInputSection &eh = *ctx.ehInputSections[i];
+        ArrayRef<Relocation> rels = eh.rels;
+        for (const EhSectionPiece &cie : eh.cies)
+          if (cie.firstRelocation != unsigned(-1))
+            resolveEhReloc(rels[cie.firstRelocation], false);
+        for (const EhSectionPiece &fde : eh.fdes) {
+          size_t firstRelI = fde.firstRelocation;
+          if (firstRelI == unsigned(-1))
+            continue;
+          uint64_t pieceEnd = fde.inputOff + fde.size;
+          for (size_t j = firstRelI, end2 = rels.size();
+               j < end2 && rels[j].offset < pieceEnd; ++j)
+            resolveEhReloc(rels[j], true);
+        }
+      }
+    });
+    for (auto &q : ehQueues)
+      queue.append(q);
+
+    // 3. Scan input sections in parallel for non-ALLOC, retained, reserved,
+    // and __start_/__stop_ C-named sections.
+    bool markUsed =
+        ctx.arg.copyRelocs &&
+        (ctx.arg.discard != DiscardPolicy::None || ctx.arg.retainSymbols);
+    bool hasKeptScripts = !ctx.script->keptSections.empty();
+    constexpr size_t secChunk = 2048;
+    size_t numSecChunks = divideCeil(ctx.inputSections.size(), secChunk);
+    SmallVector<SmallVector<InputSection *, 0>, 0> secQueues(numSecChunks);
+    SmallVector<SmallVector<InputSectionBase *, 0>, 0> cNamedChunks(
+        numSecChunks);
+    SmallVector<SmallVector<InputSectionBase *, 0>, 0> maybeKeepChunks(
+        hasKeptScripts ? numSecChunks : 0);
+    parallelFor(0, numSecChunks, [&](size_t c) {
+      size_t begin = c * secChunk;
+      size_t end = std::min(begin + secChunk, ctx.inputSections.size());
+      auto &localQueue = secQueues[c];
+      auto &localCNamed = cNamedChunks[c];
+      for (size_t i = begin; i != end; ++i) {
+        InputSectionBase *sec = ctx.inputSections[i];
+        if (sec->flags & SHF_GNU_RETAIN) {
+          enqueueAtomic(sec, 0, localQueue);
+          continue;
+        }
+        if (sec->flags & SHF_LINK_ORDER)
+          continue;
+        if (!(sec->flags & SHF_ALLOC)) {
+          if (!isStaticRelSecType(sec->type) && !sec->nextInSectionGroup) {
+            utils::atomicRef(sec->partition)
+                .store(1, std::memory_order_relaxed);
+            for (InputSection *isec : sec->dependentSections)
+              utils::atomicRef(isec->partition)
+                  .store(1, std::memory_order_relaxed);
+            if (markUsed)
+              markUsedSymbols<ELFT>(*sec);
+          }
+        }
+        if (isReserved(sec)) {
+          enqueueAtomic(sec, 0, localQueue);
+        } else if (hasKeptScripts) {
+          maybeKeepChunks[c].push_back(sec);
+        } else if ((!ctx.arg.zStartStopGC ||
+                    sec->name.starts_with("__libc_")) &&
+                   isValidCIdentifier(sec->name)) {
+          localCNamed.push_back(sec);
+        }
+      }
+    });
+    for (auto &q : secQueues)
+      queue.append(q);
+    for (auto &cn : cNamedChunks)
+      for (InputSectionBase *sec : cn) {
+        cNamedSections[ctx.saver.save("__start_" + sec->name)].push_back(sec);
+        cNamedSections[ctx.saver.save("__stop_" + sec->name)].push_back(sec);
+      }
+    for (auto &mk : maybeKeepChunks)
+      for (InputSectionBase *sec : mk) {
+        if (ctx.script->shouldKeep(sec)) {
+          enqueue(sec, /*offset=*/0, /*sym=*/nullptr,
+                  {std::nullopt, "KEEP in linker script"});
+        } else if ((!ctx.arg.zStartStopGC ||
+                    sec->name.starts_with("__libc_")) &&
+                   isValidCIdentifier(sec->name)) {
+          cNamedSections[ctx.saver.save("__start_" + sec->name)].push_back(sec);
+          cNamedSections[ctx.saver.save("__stop_" + sec->name)].push_back(sec);
+        }
+      }
+
+    markParallel();
+    return;
+  }
+
   // Add GC root symbols.
 
   for (Symbol *sym : ctx.symtab->getSymbols()) {
@@ -535,10 +719,7 @@ void MarkLive<ELFT, TrackWhyLive>::visit(
           if (offset >= ms->content().size())
             return;
         }
-        auto &piece = ms->getSectionPiece(offset);
-        auto &word = utils::atomicRef(*(&piece.inputOff + 1));
-        constexpr uint32_t liveBit = sys::IsBigEndianHost ? (1U << 31) : 1U;
-        word.fetch_or(liveBit, std::memory_order_relaxed);
+        markMergePieceAtomic(ms, offset);
       }
       mark(relSec);
       return;
