@@ -1375,13 +1375,46 @@ void elf::postScanRelocations(Ctx &ctx) {
   }
 
   assert(ctx.symAux.size() == 1);
-  for (Symbol *sym : ctx.symtab->getSymbols())
-    fn(*sym);
+  // Almost all global and local symbols have no dynamic relocations, ifunc, or
+  // memtag state. Filter in parallel and process matches serially in input
+  // order to keep GOT/PLT/auxIdx assignment deterministic.
+  auto needsPostScan = [](const Symbol &sym) {
+    return sym.needsDynReloc() || sym.isGnuIFunc() || sym.isTagged();
+  };
+
+  ArrayRef<Symbol *> globals = ctx.symtab->getSymbols();
+  constexpr size_t symChunk = 4096;
+  size_t numGlobalChunks = divideCeil(globals.size(), symChunk);
+  SmallVector<SmallVector<Symbol *, 0>, 0> globalMatches(numGlobalChunks);
+  parallelFor(0, numGlobalChunks, [&](size_t c) {
+    size_t begin = c * symChunk;
+    size_t end = std::min(begin + symChunk, globals.size());
+    auto &out = globalMatches[c];
+    for (size_t i = begin; i != end; ++i)
+      if (needsPostScan(*globals[i]))
+        out.push_back(globals[i]);
+  });
 
   // Local symbols may need the aforementioned non-preemptible ifunc and GOT
   // handling. They don't need regular PLT.
-  for (ELFFileBase *file : ctx.objectFiles)
-    for (Symbol *sym : file->getLocalSymbols())
+  constexpr size_t fileChunk = 64;
+  size_t numFileChunks = divideCeil(ctx.objectFiles.size(), fileChunk);
+  SmallVector<SmallVector<Symbol *, 0>, 0> localMatches(numFileChunks);
+  parallelFor(0, numFileChunks, [&](size_t c) {
+    size_t begin = c * fileChunk;
+    size_t end = std::min(begin + fileChunk, ctx.objectFiles.size());
+    auto &out = localMatches[c];
+    for (size_t i = begin; i != end; ++i)
+      for (Symbol *sym : ctx.objectFiles[i]->getLocalSymbols())
+        if (needsPostScan(*sym))
+          out.push_back(sym);
+  });
+
+  for (auto &matches : globalMatches)
+    for (Symbol *sym : matches)
+      fn(*sym);
+  for (auto &matches : localMatches)
+    for (Symbol *sym : matches)
       fn(*sym);
 
   if (needsTlsIe)
