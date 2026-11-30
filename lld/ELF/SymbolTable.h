@@ -15,6 +15,9 @@
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/Threading.h"
 #include <array>
+#include <atomic>
+#include <cstring>
+#include <memory>
 #include <mutex>
 
 namespace lld::elf {
@@ -62,7 +65,7 @@ public:
   // without locking. Must only be called when `concurrent` is false.
   Symbol *lookupInterned(llvm::CachedHashStringRef name) const {
     assert(!concurrent);
-    return shards[name.hash() >> 24].map.lookup(name);
+    return shards[name.hash() >> ShardShift].lookup(name);
   }
   // True while worker threads run. The shards are locked only then.
   bool concurrent = false;
@@ -108,19 +111,77 @@ private:
 
   Ctx &ctx;
 
-  // Shard by the high bits of the hash so that lookups can run in parallel.
-  struct Shard {
-    // A map from symbol name to the symbol.
-    llvm::DenseMap<llvm::CachedHashStringRef, Symbol *> map;
-    std::mutex mu;
-    std::unique_lock<std::mutex> getLock(bool concurrent) {
-      return concurrent ? std::unique_lock<std::mutex>(mu)
-                        : std::unique_lock<std::mutex>();
+  // Shard by the high bits of the hash so that lookups and insertions run in
+  // parallel. Lookups are lock-free: buckets are only populated (never deleted)
+  // and published with a release store on `sym`; resized tables are published
+  // with a release store on `table` while previous tables remain alive until
+  // SymbolTable destruction.
+  struct Bucket {
+    const char *data;
+    uint32_t size;
+    uint32_t hash;
+    std::atomic<Symbol *> sym{nullptr};
+  };
+  struct Table {
+    uint32_t mask;
+    uint32_t count = 0;
+    std::unique_ptr<Bucket[]> buckets;
+    explicit Table(uint32_t numBuckets)
+        : mask(numBuckets - 1),
+          buckets(std::make_unique<Bucket[]>(numBuckets)) {}
+    void insertUnchecked(const char *p, uint32_t sz, uint32_t h, Symbol *sym) {
+      uint32_t idx = h & mask;
+      while (buckets[idx].sym.load(std::memory_order_relaxed))
+        idx = (idx + 1) & mask;
+      Bucket &b = buckets[idx];
+      b.data = p;
+      b.size = sz;
+      b.hash = h;
+      b.sym.store(sym, std::memory_order_relaxed);
+      ++count;
+    }
+    void rehashFrom(const Table &src) {
+      uint32_t srcSize = src.mask + 1;
+      for (uint32_t i = 0; i != srcSize; ++i) {
+        const Bucket &oldB = src.buckets[i];
+        if (Symbol *oldSym = oldB.sym.load(std::memory_order_relaxed))
+          insertUnchecked(oldB.data, oldB.size, oldB.hash, oldSym);
+      }
     }
   };
-  std::array<Shard, 256> shards;
+  struct alignas(64) Shard {
+    std::atomic<Table *> table{nullptr};
+    std::mutex mu;
+    SmallVector<std::unique_ptr<Table>, 0> tables;
+
+    Symbol *lookup(llvm::CachedHashStringRef name) const {
+      const Table *t = table.load(std::memory_order_acquire);
+      if (!t)
+        return nullptr;
+      uint32_t h = name.hash();
+      uint32_t mask = t->mask;
+      const char *p = name.data();
+      uint32_t sz = name.size();
+      const Bucket *buckets = t->buckets.get();
+      for (uint32_t idx = h & mask;; idx = (idx + 1) & mask) {
+        const Bucket &b = buckets[idx];
+        Symbol *sym = b.sym.load(std::memory_order_acquire);
+        if (!sym)
+          return nullptr;
+        if (b.hash == h && b.size == sz &&
+            (sz == 0 || b.data == p || std::memcmp(b.data, p, sz) == 0))
+          return sym;
+      }
+    }
+    Symbol *intern(llvm::CachedHashStringRef name, bool concurrent);
+    void set(llvm::CachedHashStringRef name, Symbol *sym);
+  };
+  static constexpr unsigned ShardBits = 10;
+  static constexpr unsigned ShardShift = 32 - ShardBits;
+  static constexpr size_t NumShards = 1u << ShardBits;
+  std::array<Shard, NumShards> shards;
   Shard &getShard(llvm::CachedHashStringRef key) {
-    return shards[key.hash() >> 24];
+    return shards[key.hash() >> ShardShift];
   }
 
   llvm::once_flag comdatGroupsOnce;
