@@ -189,15 +189,31 @@ struct VersionDefinition {
 
 // Deferred file-load job: one per input, expanded by loadFiles().
 struct LoadJob {
-  enum Kind : uint8_t { Obj, Bitcode, Archive, Shared, Binary };
+  enum Kind : uint8_t {
+    Unresolved,
+    Obj,
+    Bitcode,
+    Archive,
+    Shared,
+    Binary,
+    Script,
+    ErrorStaticShared,
+    ErrorUnknown,
+  };
   llvm::MemoryBufferRef mbref;
+  std::unique_ptr<llvm::MemoryBuffer> mb;
+  std::error_code openError;
   llvm::StringRef path;
+  llvm::StringRef resolvedPath;
   Kind kind;
   bool inWholeArchive;
   bool lazy;
   bool asNeeded;
+  bool isStatic;
+  bool formatBinary;
   bool withLOption;
-  uint32_t groupId;
+  bool inGroup;
+  uint32_t groupTag;
   SmallVector<std::unique_ptr<InputFile>, 0> out;
   std::vector<std::unique_ptr<llvm::MemoryBuffer>> thinBufs;
   SmallVector<std::pair<std::string, llvm::StringRef>, 0> tarEntries;
@@ -228,6 +244,7 @@ private:
 
   // True inside createFiles(): defers to loadFiles().
   bool deferLoad = false;
+  uint32_t nextGroupTag = 0;
   SmallVector<LoadJob, 0> loadJobs;
 
   std::unique_ptr<BitcodeCompiler> lto;

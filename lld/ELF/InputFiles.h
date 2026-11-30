@@ -40,6 +40,9 @@ class Symbol;
 std::string toStr(Ctx &, const InputFile *f);
 const ELFSyncStream &operator<<(const ELFSyncStream &, const InputFile *);
 
+// Resolves --chroot and --remap-inputs for an input file path.
+StringRef resolveInputPath(Ctx &, StringRef path);
+
 // Opens a given file.
 std::optional<MemoryBufferRef> readFile(Ctx &, StringRef path);
 

@@ -224,59 +224,29 @@ std::vector<std::pair<MemoryBufferRef, uint64_t>> static getArchiveMembers(
   return v;
 }
 
-// Opens a file and create a file object. Path has to be resolved already.
-// Every regular input (not linker scripts) is recorded as a
-// LoadJob. Inside createFiles() jobs batch up and are expanded in parallel at
-// the end. Outside createFiles() (e.g. addDependentLibrary during parseFiles)
-// the single job is expanded immediately.
+// Record a file to be opened and loaded. Path has to be resolved already.
+// Inside createFiles() jobs batch up and are opened and expanded in parallel
+// by loadFiles(). Outside createFiles() (e.g. addDependentLibrary during
+// parseFiles, or inside linker scripts) the single job is expanded immediately.
 void LinkerDriver::addFile(StringRef path, bool withLOption) {
-  using namespace sys::fs;
-
-  std::optional<MemoryBufferRef> buffer = readFile(ctx, path);
-  if (!buffer)
-    return;
-  MemoryBufferRef mbref = *buffer;
-
-  LoadJob::Kind kind = LoadJob::Binary;
-  if (!ctx.arg.formatBinary) {
-    switch (identify_magic(mbref.getBuffer())) {
-    case file_magic::unknown:
-      readLinkerScript(ctx, mbref);
-      return;
-    case file_magic::archive:
-      kind = LoadJob::Archive;
-      break;
-    case file_magic::elf_relocatable:
-      kind = LoadJob::Obj;
-      break;
-    case file_magic::bitcode:
-      kind = LoadJob::Bitcode;
-      break;
-    case file_magic::elf_shared_object:
-      if (ctx.arg.isStatic) {
-        Err(ctx) << "attempted static link of dynamic object " << path;
-        return;
-      }
-      kind = LoadJob::Shared;
-      break;
-    default:
-      Err(ctx) << path << ": unknown file type";
-      return;
-    }
-  }
-  loadJobs.push_back({mbref,
+  StringRef resolvedPath = resolveInputPath(ctx, path);
+  loadJobs.push_back({{},
+                      nullptr,
+                      {},
                       path,
-                      kind,
+                      resolvedPath,
+                      LoadJob::Unresolved,
                       inWholeArchive,
                       inLib,
                       ctx.arg.asNeeded,
+                      ctx.arg.isStatic,
+                      ctx.arg.formatBinary,
                       withLOption,
-                      nextGroupId,
+                      isInGroup,
+                      nextGroupTag,
                       {},
                       {},
                       {}});
-  if (!isInGroup)
-    ++nextGroupId;
   if (!deferLoad)
     loadFiles();
 }
@@ -2118,8 +2088,16 @@ static bool isFormatBinary(Ctx &ctx, StringRef s) {
 
 // Expand LoadJob entries recorded by addFile(). Called in batch from
 // createFiles() (parallel), or immediately from addFile() for late additions
-// like dependent libraries (single job, runs inline).
+// like dependent libraries or linker script inputs (single job, runs inline).
 void LinkerDriver::loadFiles() {
+  if (loadJobs.empty())
+    return;
+
+  // Move jobs out into a local vector so that implicit linker scripts processed
+  // during the merge loop below can recursively call addFile() / loadFiles().
+  SmallVector<LoadJob, 0> jobs = std::move(loadJobs);
+  loadJobs.clear();
+
   // BitcodeFile / fatLTO constructors call ctx.saver which is not thread-safe.
   // SharedFile and ObjFile constructors are safe without the mutex.
   std::mutex mu;
@@ -2144,78 +2122,179 @@ void LinkerDriver::loadFiles() {
     return createObjFile(ctx, mb, arPath, lazy);
   };
 
-  {
-    llvm::TimeTraceScope timeScope("Parallel load");
-    parallelFor(0, loadJobs.size(), [&](size_t i) {
-      LoadJob &job = loadJobs[i];
-      switch (job.kind) {
-      case LoadJob::Obj:
-      case LoadJob::Bitcode:
-        job.out.push_back(makeFile(job.mbref,
-                                   job.kind == LoadJob::Bitcode
-                                       ? file_magic::bitcode
-                                       : file_magic::elf_relocatable,
-                                   "", 0, job.lazy));
+  auto processJob = [&](size_t i) {
+    LoadJob &job = jobs[i];
+    auto mbOrErr =
+        MemoryBuffer::getFile(job.resolvedPath, /*IsText=*/false,
+                              /*RequiresNullTerminator=*/false);
+    if (auto ec = mbOrErr.getError()) {
+      job.openError = ec;
+      return;
+    }
+    job.mb = std::move(*mbOrErr);
+    job.mbref = job.mb->getMemBufferRef();
+
+    if (job.formatBinary) {
+      job.kind = LoadJob::Binary;
+    } else {
+      switch (identify_magic(job.mbref.getBuffer())) {
+      case file_magic::unknown:
+        job.kind = LoadJob::Script;
+        return;
+      case file_magic::archive:
+        job.kind = LoadJob::Archive;
         break;
-      case LoadJob::Archive: {
-        // Scan all archive members rather than using the archive symbol
-        // index. We assume the archive symbol table order matches the order
-        // of symbols in the member symbol tables. All files within the
-        // archive share the same group ID to allow mutual references for
-        // --warn-backrefs.
-        auto members = getArchiveMembers(ctx, job);
-        job.out.reserve(members.size());
-        bool lazy = !job.inWholeArchive;
-        for (const auto &[mb, offset] : members) {
-          auto mm = identify_magic(mb.getBuffer());
-          if (mm == file_magic::elf_relocatable || mm == file_magic::bitcode ||
-              job.inWholeArchive)
-            job.out.push_back(makeFile(mb, mm, job.path, offset, lazy));
-          else
-            Warn(ctx) << job.path << ": archive member '"
-                      << mb.getBufferIdentifier()
-                      << "' is neither ET_REL nor LLVM bitcode";
+      case file_magic::elf_relocatable:
+        job.kind = LoadJob::Obj;
+        break;
+      case file_magic::bitcode:
+        job.kind = LoadJob::Bitcode;
+        break;
+      case file_magic::elf_shared_object:
+        if (job.isStatic) {
+          job.kind = LoadJob::ErrorStaticShared;
+          return;
         }
+        job.kind = LoadJob::Shared;
         break;
+      default:
+        job.kind = LoadJob::ErrorUnknown;
+        return;
       }
-      case LoadJob::Shared: {
-        // Shared objects are identified by soname. soname is (if specified)
-        // DT_SONAME and falls back to filename. If a file was specified by
-        // -lfoo, the directory part is ignored.
-        StringRef bufPath = job.mbref.getBufferIdentifier();
-        auto f = std::make_unique<SharedFile>(
-            ctx, job.mbref,
-            job.withLOption ? path::filename(bufPath) : bufPath);
-        f->init();
-        f->isNeeded = !job.asNeeded;
-        job.out.push_back(std::move(f));
-        break;
+    }
+
+    switch (job.kind) {
+    case LoadJob::Obj:
+    case LoadJob::Bitcode:
+      job.out.push_back(makeFile(job.mbref,
+                                 job.kind == LoadJob::Bitcode
+                                     ? file_magic::bitcode
+                                     : file_magic::elf_relocatable,
+                                 "", 0, job.lazy));
+      break;
+    case LoadJob::Archive: {
+      // Scan all archive members rather than using the archive symbol
+      // index. We assume the archive symbol table order matches the order
+      // of symbols in the member symbol tables. All files within the
+      // archive share the same group ID to allow mutual references for
+      // --warn-backrefs.
+      auto members = getArchiveMembers(ctx, job);
+      job.out.reserve(members.size());
+      bool lazy = !job.inWholeArchive;
+      for (const auto &[mb, offset] : members) {
+        auto mm = identify_magic(mb.getBuffer());
+        if (mm == file_magic::elf_relocatable || mm == file_magic::bitcode ||
+            job.inWholeArchive)
+          job.out.push_back(makeFile(mb, mm, job.path, offset, lazy));
+        else
+          Warn(ctx) << job.path << ": archive member '"
+                    << mb.getBufferIdentifier()
+                    << "' is neither ET_REL nor LLVM bitcode";
       }
-      case LoadJob::Binary:
-        job.out.push_back(std::make_unique<BinaryFile>(ctx, job.mbref));
-        break;
-      }
-      for (auto &m : job.out)
-        m->groupId = job.groupId;
-    });
+      break;
+    }
+    case LoadJob::Shared: {
+      // Shared objects are identified by soname. soname is (if specified)
+      // DT_SONAME and falls back to filename. If a file was specified by
+      // -lfoo, the directory part is ignored.
+      StringRef bufPath = job.mbref.getBufferIdentifier();
+      auto f = std::make_unique<SharedFile>(
+          ctx, job.mbref,
+          job.withLOption ? path::filename(bufPath) : bufPath);
+      f->init();
+      f->isNeeded = !job.asNeeded;
+      job.out.push_back(std::move(f));
+      break;
+    }
+    case LoadJob::Binary:
+      job.out.push_back(std::make_unique<BinaryFile>(ctx, job.mbref));
+      break;
+    default:
+      llvm_unreachable("handled above");
+    }
+  };
+
+  if (jobs.size() == 1) {
+    processJob(0);
+  } else {
+    llvm::TimeTraceScope timeScope("Parallel load");
+    parallelFor(0, jobs.size(), processJob);
   }
 
   size_t numFiles = 0;
-  for (auto &job : loadJobs)
+  size_t numBufs = 0;
+  for (auto &job : jobs) {
     numFiles += job.out.size();
+    numBufs += (job.mb != nullptr) + job.thinBufs.size();
+  }
   files.reserve(files.size() + numFiles);
-  for (auto &job : loadJobs) {
+  ctx.memoryBuffers.reserve(ctx.memoryBuffers.size() + numBufs);
+
+  std::optional<uint32_t> activeGroupTag;
+  for (auto &job : jobs) {
+    if (LLVM_UNLIKELY(ctx.e.verbose))
+      Log(ctx) << job.resolvedPath;
+    if (LLVM_UNLIKELY(!ctx.arg.dependencyFile.empty()))
+      ctx.arg.dependencyFiles.insert(llvm::CachedHashString(job.resolvedPath));
+    if (job.openError) {
+      ErrAlways(ctx) << "cannot open " << job.resolvedPath << ": "
+                     << job.openError.message();
+      continue;
+    }
+    ctx.memoryBuffers.push_back(std::move(job.mb));
+    if (LLVM_UNLIKELY(ctx.tar != nullptr))
+      ctx.tar->append(relativeToRoot(job.resolvedPath), job.mbref.getBuffer());
+
+    if (job.inGroup) {
+      if (!activeGroupTag || *activeGroupTag != job.groupTag) {
+        if (activeGroupTag)
+          ++nextGroupId;
+        activeGroupTag = job.groupTag;
+      }
+    } else if (activeGroupTag) {
+      ++nextGroupId;
+      activeGroupTag.reset();
+    }
+
+    if (job.kind == LoadJob::Script) {
+      SaveAndRestore saveDefer(deferLoad, false);
+      SaveAndRestore saveWholeArchive(inWholeArchive, job.inWholeArchive);
+      SaveAndRestore saveInLib(inLib, job.lazy);
+      SaveAndRestore saveAsNeeded(ctx.arg.asNeeded, job.asNeeded);
+      SaveAndRestore saveStatic(ctx.arg.isStatic, job.isStatic);
+      SaveAndRestore saveBinary(ctx.arg.formatBinary, job.formatBinary);
+      SaveAndRestore saveInGroup(isInGroup, job.inGroup);
+      readLinkerScript(ctx, job.mbref);
+      continue;
+    }
+    if (job.kind == LoadJob::ErrorStaticShared) {
+      Err(ctx) << "attempted static link of dynamic object " << job.path;
+      continue;
+    }
+    if (job.kind == LoadJob::ErrorUnknown) {
+      Err(ctx) << job.path << ": unknown file type";
+      continue;
+    }
+
+    uint32_t gid = nextGroupId;
+    if (!job.inGroup)
+      ++nextGroupId;
+    for (auto &m : job.out)
+      m->groupId = gid;
+
     if (job.kind == LoadJob::Archive)
       archiveFiles.emplace_back(job.path, (unsigned)job.out.size());
-    if (ctx.tar)
-      for (const auto &[path, data] : job.tarEntries)
-        ctx.tar->append(path, data);
     files.append(std::make_move_iterator(job.out.begin()),
                  std::make_move_iterator(job.out.end()));
     ctx.memoryBuffers.append(std::make_move_iterator(job.thinBufs.begin()),
                              std::make_move_iterator(job.thinBufs.end()));
   }
-  loadJobs.clear();
+  if (LLVM_UNLIKELY(ctx.tar != nullptr))
+    for (auto &job : jobs)
+      for (const auto &[path, data] : job.tarEntries)
+        ctx.tar->append(path, data);
+  if (activeGroupTag && !isInGroup)
+    ++nextGroupId;
 }
 
 void LinkerDriver::createFiles(opt::InputArgList &args) {
@@ -2230,30 +2309,37 @@ void LinkerDriver::createFiles(opt::InputArgList &args) {
   // Iterate over argv to process input files and positional arguments.
   std::optional<MemoryBufferRef> defaultScript;
   nextGroupId = 0;
+  nextGroupTag = 0;
   isInGroup = false;
   bool hasInput = false, hasScript = false;
   for (auto *arg : args) {
     switch (arg->getOption().getID()) {
-    case OPT_library:
+    case OPT_library: {
+      loadFiles();
+      SaveAndRestore saveInline(deferLoad, false);
       addLibrary(arg->getValue());
       hasInput = true;
       break;
+    }
     case OPT_INPUT:
       addFile(arg->getValue(), /*withLOption=*/false);
       hasInput = true;
       break;
     case OPT_defsym: {
+      loadFiles();
       readDefsym(ctx, MemoryBufferRef(arg->getValue(), "--defsym"));
       break;
     }
     case OPT_script:
     case OPT_default_script:
+      loadFiles();
       if (std::optional<std::string> path =
               searchScript(ctx, arg->getValue())) {
         if (std::optional<MemoryBufferRef> mb = readFile(ctx, *path)) {
           if (arg->getOption().matches(OPT_default_script)) {
             defaultScript = mb;
           } else {
+            SaveAndRestore saveInline(deferLoad, false);
             readLinkerScript(ctx, *mb);
             hasScript = true;
           }
@@ -2287,6 +2373,7 @@ void LinkerDriver::createFiles(opt::InputArgList &args) {
       inWholeArchive = false;
       break;
     case OPT_just_symbols:
+      loadFiles();
       if (std::optional<MemoryBufferRef> mb = readFile(ctx, arg->getValue())) {
         files.push_back(createObjFile(ctx, *mb));
         files.back()->justSymbols = true;
@@ -2303,12 +2390,15 @@ void LinkerDriver::createFiles(opt::InputArgList &args) {
       if (isInGroup)
         ErrAlways(ctx) << "nested --start-group";
       isInGroup = true;
+      ++nextGroupTag;
       break;
     case OPT_end_group:
       if (!isInGroup)
         ErrAlways(ctx) << "stray --end-group";
       isInGroup = false;
-      ++nextGroupId;
+      ++nextGroupTag;
+      if (loadJobs.empty())
+        ++nextGroupId;
       break;
     case OPT_start_lib:
       if (inLib)
@@ -2317,13 +2407,16 @@ void LinkerDriver::createFiles(opt::InputArgList &args) {
         ErrAlways(ctx) << "may not nest --start-lib in --start-group";
       inLib = true;
       isInGroup = true;
+      ++nextGroupTag;
       break;
     case OPT_end_lib:
       if (!inLib)
         ErrAlways(ctx) << "stray --end-lib";
       inLib = false;
       isInGroup = false;
-      ++nextGroupId;
+      ++nextGroupTag;
+      if (loadJobs.empty())
+        ++nextGroupId;
       break;
     case OPT_push_state:
       stack.emplace_back(ctx.arg.asNeeded, ctx.arg.isStatic, inWholeArchive);
@@ -2340,9 +2433,11 @@ void LinkerDriver::createFiles(opt::InputArgList &args) {
     }
   }
 
-  if (defaultScript && !hasScript)
-    readLinkerScript(ctx, *defaultScript);
   loadFiles();
+  if (defaultScript && !hasScript) {
+    SaveAndRestore saveInline(deferLoad, false);
+    readLinkerScript(ctx, *defaultScript);
+  }
   if (files.empty() && !hasInput && errCount(ctx) == 0)
     ErrAlways(ctx) << "no input files";
 }
