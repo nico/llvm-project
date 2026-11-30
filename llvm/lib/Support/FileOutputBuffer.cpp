@@ -23,6 +23,13 @@
 #include <io.h>
 #endif
 
+#if defined(__linux__)
+#include <fcntl.h>
+#include <linux/magic.h>
+#include <sys/mman.h>
+#include <sys/vfs.h>
+#endif
+
 using namespace llvm;
 using namespace llvm::sys;
 
@@ -137,6 +144,18 @@ createOnDiskBuffer(StringRef Path, size_t Size, unsigned Mode) {
     return errorCodeToError(EC);
   }
 
+#if defined(__linux__)
+  // For large output files, preallocate disk extents (except on tmpfs where
+  // fallocate synchronously zeroes every page on one thread) to avoid block
+  // allocator contention during parallel writes.
+  constexpr size_t HugePageHintThreshold = 2 * 1024 * 1024;
+  if (Size >= HugePageHintThreshold) {
+    struct statfs FS;
+    if (::fstatfs(File.FD, &FS) != 0 || FS.f_type != TMPFS_MAGIC)
+      (void)::fallocate(File.FD, 0, 0, static_cast<off_t>(Size));
+  }
+#endif
+
   // Mmap it.
   std::error_code EC;
   fs::mapped_file_region MappedFile =
@@ -149,6 +168,13 @@ createOnDiskBuffer(StringRef Path, size_t Size, unsigned Mode) {
     consumeError(File.discard());
     return createInMemoryBuffer(Path, Size, Mode);
   }
+
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+  // Hint transparent huge pages / large folios so parallel writers incur far
+  // fewer page faults and unmapping at commit time tears down fewer PTEs.
+  if (Size >= HugePageHintThreshold)
+    (void)::madvise(MappedFile.data(), Size, MADV_HUGEPAGE);
+#endif
 
   return std::make_unique<OnDiskBuffer>(Path, std::move(File),
                                          std::move(MappedFile));
