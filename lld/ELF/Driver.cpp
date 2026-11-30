@@ -3696,16 +3696,44 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
     // Now that we have a complete list of input files.
     // Beyond this point, no new files are added.
     // Aggregate all input sections into one place.
-    for (InputFile *f : ctx.objectFiles) {
-      for (InputSectionBase *s : f->getSections()) {
+    const size_t numObjs = ctx.objectFiles.size();
+    SmallVector<size_t, 0> inOffsets(numObjs, llvm::for_overwrite);
+    SmallVector<size_t, 0> ehOffsets(numObjs, llvm::for_overwrite);
+    parallelForFineGrained(numObjs, [&](size_t i) {
+      size_t in = 0, eh = 0;
+      for (InputSectionBase *s : ctx.objectFiles[i]->getSections()) {
         if (!s || s == &InputSection::discarded)
           continue;
         if (LLVM_UNLIKELY(isa<EhInputSection>(s)))
-          ctx.ehInputSections.push_back(cast<EhInputSection>(s));
+          ++eh;
         else
-          ctx.inputSections.push_back(s);
+          ++in;
       }
+      inOffsets[i] = in;
+      ehOffsets[i] = eh;
+    });
+
+    size_t inTotal = ctx.inputSections.size();
+    size_t ehTotal = ctx.ehInputSections.size();
+    for (size_t i = 0; i != numObjs; ++i) {
+      inTotal += std::exchange(inOffsets[i], inTotal);
+      ehTotal += std::exchange(ehOffsets[i], ehTotal);
     }
+    ctx.inputSections.resize_for_overwrite(inTotal);
+    ctx.ehInputSections.resize_for_overwrite(ehTotal);
+
+    parallelForFineGrained(numObjs, [&](size_t i) {
+      InputSectionBase **inDst = ctx.inputSections.data() + inOffsets[i];
+      EhInputSection **ehDst = ctx.ehInputSections.data() + ehOffsets[i];
+      for (InputSectionBase *s : ctx.objectFiles[i]->getSections()) {
+        if (!s || s == &InputSection::discarded)
+          continue;
+        if (LLVM_UNLIKELY(isa<EhInputSection>(s)))
+          *ehDst++ = cast<EhInputSection>(s);
+        else
+          *inDst++ = s;
+      }
+    });
     for (BinaryFile *f : ctx.binaryFiles)
       for (InputSectionBase *s : f->getSections())
         ctx.inputSections.push_back(cast<InputSection>(s));
