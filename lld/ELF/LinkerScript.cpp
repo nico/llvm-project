@@ -1493,10 +1493,24 @@ bool LinkerScript::assignOffsets(OutputSection *sec) {
   bool synthesizeAlign =
       ctx.arg.relocatable && ctx.arg.relax && (sec->flags & SHF_EXECINSTR) &&
       (ctx.arg.emachine == EM_LOONGARCH || ctx.arg.emachine == EM_RISCV);
+  bool usedCache = false;
+  if (!synthesizeAlign && !cachedLayouts.empty()) {
+    auto it = cachedLayouts.find(sec);
+    if (it != cachedLayouts.end()) {
+      if ((sec->addr & (it->second.maxAlign - 1)) == 0) {
+        dot += it->second.totalSize;
+        expandOutputSection(it->second.totalSize);
+        usedCache = true;
+      } else {
+        cachedLayouts.erase(it);
+      }
+    }
+  }
   // We visited SectionsCommands from processSectionCommands to
   // layout sections. Now, we visit SectionsCommands again to fix
   // section offsets.
-  for (SectionCommand *cmd : sec->commands) {
+  for (SectionCommand *cmd :
+       usedCache ? ArrayRef<SectionCommand *>() : ArrayRef(sec->commands)) {
     // This handles the assignments to symbol or to the dot.
     if (auto *assign = dyn_cast<SymbolAssignment>(cmd)) {
       assign->addr = dot;
@@ -1789,7 +1803,82 @@ LinkerScript::AddressState::AddressState(const LinkerScript &script) {
 // Return an output section that has changed its address or null, and a symbol
 // that has changed its section or value (or nullptr if no symbol has changed).
 std::pair<const OutputSection *, const Defined *>
-LinkerScript::assignAddresses() {
+LinkerScript::assignAddresses(bool cacheLayouts) {
+  if (!cacheLayouts)
+    cachedLayouts.clear();
+
+  // Precompute relative input-section offsets in parallel for simple output
+  // sections (single InputSectionDescription, no explicit address expression or
+  // potential spills). When cacheLayouts is set, entries remain valid across
+  // passes as long as no synthetic section in the OutputSection changed size
+  // and no layout-mutating transform invalidated the cache.
+  if (potentialSpillLists.empty()) {
+    const bool maySynthesizeAlign =
+        ctx.arg.relocatable && ctx.arg.relax &&
+        (ctx.arg.emachine == EM_LOONGARCH || ctx.arg.emachine == EM_RISCV);
+    SmallVector<std::pair<OutputSection *, ArrayRef<InputSection *>>, 32>
+        toCompute;
+    for (SectionCommand *cmd : sectionCommands) {
+      auto *osd = dyn_cast<OutputDesc>(cmd);
+      if (!osd)
+        continue;
+      OutputSection *sec = &osd->osec;
+      if ((sec->addrExpr && hasSectionsCommand) || sec->commands.size() != 1 ||
+          (maySynthesizeAlign && (sec->flags & SHF_EXECINSTR)))
+        continue;
+      auto *isd = dyn_cast<InputSectionDescription>(sec->commands[0]);
+      if (!isd || isd->sections.size() < 64)
+        continue;
+      auto it = cachedLayouts.find(sec);
+      if (it != cachedLayouts.end()) {
+        bool valid = true;
+        for (auto [ss, oldSize] : it->second.synthSizes) {
+          if (ss->getSize() != oldSize) {
+            valid = false;
+            break;
+          }
+        }
+        if (valid)
+          continue;
+      }
+      toCompute.push_back({sec, isd->sections});
+    }
+
+    if (!toCompute.empty()) {
+      SmallVector<CachedSecLayout, 0> computed(toCompute.size());
+      auto computeOne = [&](size_t idx) {
+        auto [sec, sections] = toCompute[idx];
+        CachedSecLayout &layout = computed[idx];
+        uint64_t off = 0;
+        uint32_t maxAlign = 1;
+        for (size_t i = 0, e = sections.size(); i != e; ++i) {
+          if (i + 8 < e)
+            LLVM_PREFETCH(sections[i + 8], 1, 0);
+          InputSection *isec = sections[i];
+          assert(isec->getParent() == sec);
+          uint32_t align = isec->addralign;
+          if (align > maxAlign)
+            maxAlign = align;
+          off = alignToPowerOf2(off, align);
+          isec->outSecOff = off;
+          size_t sz = isec->getSize();
+          if (LLVM_UNLIKELY(isa<SyntheticSection>(isec)))
+            layout.synthSizes.push_back({cast<SyntheticSection>(isec), sz});
+          off += sz;
+        }
+        layout.totalSize = off;
+        layout.maxAlign = maxAlign;
+      };
+      if (toCompute.size() > 1 && ctx.arg.threadCount > 1)
+        parallelFor(0, toCompute.size(), computeOne);
+      else
+        for (size_t i = 0, e = toCompute.size(); i != e; ++i)
+          computeOne(i);
+      for (size_t i = 0, e = toCompute.size(); i != e; ++i)
+        cachedLayouts[toCompute[i].first] = std::move(computed[i]);
+    }
+  }
+
   if (hasSectionsCommand) {
     // With a linker script, assignment of addresses to headers is covered by
     // allocateHeaders().
@@ -1824,6 +1913,8 @@ LinkerScript::assignAddresses() {
   }
 
   state = nullptr;
+  if (!cacheLayouts)
+    cachedLayouts.clear();
   return {changedOsec, getChangedSymbolAssignment(oldValues)};
 }
 

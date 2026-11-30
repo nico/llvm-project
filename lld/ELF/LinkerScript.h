@@ -341,6 +341,13 @@ class LinkerScript final {
 
   bool assignOffsets(OutputSection *sec);
 
+  struct CachedSecLayout {
+    uint64_t totalSize = 0;
+    uint32_t maxAlign = 1;
+    SmallVector<std::pair<const SyntheticSection *, uint64_t>, 2> synthSizes;
+  };
+  llvm::DenseMap<const OutputSection *, CachedSecLayout> cachedLayouts;
+
   // This captures the local AddressState and makes it accessible
   // deliberately. This is needed as there are some cases where we cannot just
   // thread the current state through to a lambda function created by the
@@ -377,7 +384,12 @@ public:
   bool needsInterpSection();
 
   bool shouldKeep(InputSectionBase *s);
-  std::pair<const OutputSection *, const Defined *> assignAddresses();
+  std::pair<const OutputSection *, const Defined *>
+  assignAddresses(bool cacheLayouts = false);
+  void invalidateSectionLayoutCache() { cachedLayouts.clear(); }
+  void invalidateSectionLayoutCache(const OutputSection *sec) {
+    cachedLayouts.erase(sec);
+  }
   bool spillSections();
   void erasePotentialSpillSections();
   void allocateHeaders(SmallVector<std::unique_ptr<PhdrEntry>, 0> &phdrs);

@@ -112,12 +112,6 @@ InputSectionBase::InputSectionBase(ObjFile<ELFT> &file,
   }
 }
 
-size_t InputSectionBase::getSize() const {
-  if (auto *s = dyn_cast<SyntheticSection>(this))
-    return s->getSize();
-  return size - bytesDropped;
-}
-
 template <class ELFT>
 static void decompressAux(Ctx &ctx, const InputSectionBase &sec,
                           ArrayRef<uint8_t> in, uint8_t *out, size_t size) {
