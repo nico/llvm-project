@@ -2865,15 +2865,17 @@ static void replaceCommonSymbols(Ctx &ctx) {
   }
 }
 
-// The section referred to by `s` is considered address-significant. Set the
-// keepUnique flag on the section if appropriate.
-static void markAddrsig(bool icfSafe, Symbol *s) {
+// Return the InputSection referred to by `s` if it should be kept unique for
+// ICF, or nullptr otherwise.
+static InputSection *getAddrsigSection(bool icfSafe, Symbol *s) {
   // We don't need to keep text sections unique under --icf=all even if they
   // are address-significant.
   if (auto *d = dyn_cast_or_null<Defined>(s))
-    if (auto *sec = dyn_cast_or_null<InputSectionBase>(d->section))
-      if (icfSafe || !(sec->flags & SHF_EXECINSTR))
-        sec->keepUnique = true;
+    if (auto *sec = dyn_cast_or_null<InputSection>(d->section))
+      if (sec->isLive() && (sec->flags & SHF_ALLOC) && !sec->keepUnique &&
+          (icfSafe || !(sec->flags & SHF_EXECINSTR)))
+        return sec;
+  return nullptr;
 }
 
 // Record sections that define symbols mentioned in --keep-unique <symbol>
@@ -2900,42 +2902,70 @@ static void findKeepUniqueSections(Ctx &ctx, opt::InputArgList &args) {
   // Symbols in the dynsym could be address-significant in other executables
   // or DSOs, so we conservatively mark them as address-significant.
   bool icfSafe = ctx.arg.icf == ICFLevel::Safe;
-  for (Symbol *sym : ctx.symtab->getSymbols())
-    if (sym->isExported)
-      markAddrsig(icfSafe, sym);
+  ArrayRef<Symbol *> globals = ctx.symtab->getSymbols();
+  constexpr size_t symChunk = 4096;
+  size_t numSymChunks = divideCeil(globals.size(), symChunk);
+  SmallVector<SmallVector<InputSection *, 0>, 0> symSecs(numSymChunks);
+  parallelFor(0, numSymChunks, [&](size_t c) {
+    size_t begin = c * symChunk;
+    size_t end = std::min(begin + symChunk, globals.size());
+    auto &out = symSecs[c];
+    for (size_t i = begin; i != end; ++i)
+      if (globals[i]->isExported)
+        if (InputSection *sec = getAddrsigSection(icfSafe, globals[i]))
+          out.push_back(sec);
+  });
+  for (auto &v : symSecs)
+    for (InputSection *sec : v)
+      sec->keepUnique = true;
 
-  // Visit the address-significance table in each object file and mark each
-  // referenced symbol as address-significant.
-  for (InputFile *f : ctx.objectFiles) {
-    auto *obj = cast<ObjFile<ELFT>>(f);
-    ArrayRef<Symbol *> syms = obj->getSymbols();
-    if (obj->addrsigSec) {
-      ArrayRef<uint8_t> contents =
-          check(obj->getObj().getSectionContents(*obj->addrsigSec));
-      const uint8_t *cur = contents.begin();
-      while (cur != contents.end()) {
-        unsigned size;
-        const char *err = nullptr;
-        uint64_t symIndex = decodeULEB128(cur, &size, contents.end(), &err);
-        if (err) {
-          Err(ctx) << f << ": could not decode addrsig section: " << err;
-          break;
+  // Visit the address-significance table in each object file in parallel and
+  // collect sections to mark unique (keepUnique is a bitfield, so perform the
+  // writes serially after the parallel decode/lookup pass).
+  constexpr size_t fileChunk = 64;
+  size_t numFileChunks = divideCeil(ctx.objectFiles.size(), fileChunk);
+  SmallVector<SmallVector<InputSection *, 0>, 0> fileSecs(numFileChunks);
+  parallelFor(0, numFileChunks, [&](size_t c) {
+    size_t begin = c * fileChunk;
+    size_t end = std::min(begin + fileChunk, ctx.objectFiles.size());
+    auto &out = fileSecs[c];
+    for (size_t i = begin; i != end; ++i) {
+      ELFFileBase *f = ctx.objectFiles[i];
+      auto *obj = cast<ObjFile<ELFT>>(f);
+      ArrayRef<Symbol *> syms = obj->getSymbols();
+      if (obj->addrsigSec) {
+        ArrayRef<uint8_t> contents =
+            check(obj->getObj().getSectionContents(*obj->addrsigSec));
+        const uint8_t *cur = contents.begin();
+        while (cur != contents.end()) {
+          unsigned size;
+          const char *err = nullptr;
+          uint64_t symIndex = decodeULEB128(cur, &size, contents.end(), &err);
+          if (err) {
+            Err(ctx) << f << ": could not decode addrsig section: " << err;
+            break;
+          }
+          if (symIndex >= syms.size()) {
+            Err(ctx) << f << ": out of range symbol index " << symIndex
+                     << " in addrsig section";
+            break;
+          }
+          if (InputSection *sec = getAddrsigSection(icfSafe, syms[symIndex]))
+            out.push_back(sec);
+          cur += size;
         }
-        if (symIndex >= syms.size()) {
-          Err(ctx) << f << ": out of range symbol index " << symIndex
-                   << " in addrsig section";
-          break;
-        }
-        markAddrsig(icfSafe, syms[symIndex]);
-        cur += size;
+      } else {
+        // If an object file does not have an address-significance table,
+        // conservatively mark all of its symbols as address-significant.
+        for (Symbol *s : syms)
+          if (InputSection *sec = getAddrsigSection(icfSafe, s))
+            out.push_back(sec);
       }
-    } else {
-      // If an object file does not have an address-significance table,
-      // conservatively mark all of its symbols as address-significant.
-      for (Symbol *s : syms)
-        markAddrsig(icfSafe, s);
     }
-  }
+  });
+  for (auto &v : fileSecs)
+    for (InputSection *sec : v)
+      sec->keepUnique = true;
 }
 
 void elf::markBuffersAsDontNeed(Ctx &ctx, bool skipLinkedOutput) {
