@@ -31,12 +31,12 @@ using namespace lld::elf;
 
 void SymbolTable::wrap(Symbol *sym, Symbol *real, Symbol *wrap) {
   // Redirect __real_foo to the original foo and foo to the original __wrap_foo.
-  auto lookup = [&](StringRef name) -> Symbol *& {
+  auto set = [&](StringRef name, Symbol *s) {
     CachedHashStringRef key(name);
-    return getShard(key).map[key];
+    getShard(key).set(key, s);
   };
-  lookup(real->getName()) = sym;
-  lookup(sym->getName()) = wrap;
+  set(real->getName(), sym);
+  set(sym->getName(), wrap);
 
   // Propagate symbol usage information to the redirected symbols.
   if (sym->isUsedInRegularObj)
@@ -91,18 +91,120 @@ Symbol *SymbolTable::insert(StringRef name) {
   return sym;
 }
 
-Symbol *SymbolTable::intern(CachedHashStringRef name) {
-  Shard &shard = getShard(name);
-  auto l = shard.getLock(concurrent);
-  Symbol *&sym = shard.map[name];
-  if (!sym) {
-    // The storage is value-initialized, so the Symbol fields are zero. Set the
-    // ones that need a non-zero value.
-    sym = reinterpret_cast<Symbol *>(makeThreadLocal<SymbolUnion>());
-    sym->setName(name.val());
-    sym->versionId = VER_NDX_GLOBAL;
-  }
+static Symbol *createPlaceholderSymbol(StringRef name) {
+  // The storage is value-initialized, so the Symbol fields are zero. Set the
+  // ones that need a non-zero value.
+  auto *sym = reinterpret_cast<Symbol *>(makeThreadLocal<SymbolUnion>());
+  sym->setName(name);
+  sym->versionId = VER_NDX_GLOBAL;
   return sym;
+}
+
+Symbol *SymbolTable::Shard::intern(CachedHashStringRef name, bool concurrent) {
+  if (Symbol *sym = lookup(name))
+    return sym;
+
+  std::unique_lock<std::mutex> l;
+  if (concurrent)
+    l = std::unique_lock<std::mutex>(mu);
+
+  uint32_t h = name.hash();
+  const char *p = name.data();
+  uint32_t sz = name.size();
+  Table *t = table.load(std::memory_order_relaxed);
+  if (!t) {
+    auto nt = std::make_unique<Table>(64);
+    t = nt.get();
+    Symbol *sym = createPlaceholderSymbol(name.val());
+    t->insertUnchecked(p, sz, h, sym);
+    tables.push_back(std::move(nt));
+    table.store(t, std::memory_order_release);
+    return sym;
+  }
+
+  uint32_t mask = t->mask;
+  Bucket *buckets = t->buckets.get();
+  for (uint32_t idx = h & mask;; idx = (idx + 1) & mask) {
+    Bucket &b = buckets[idx];
+    Symbol *sym = b.sym.load(std::memory_order_relaxed);
+    if (!sym) {
+      uint32_t numBuckets = mask + 1;
+      // Keep load factor <= 62.5% for short linear-probing chains.
+      if ((t->count + 1) * 8 >= numBuckets * 5) {
+        auto nt = std::make_unique<Table>(numBuckets * 2);
+        Table *newT = nt.get();
+        newT->rehashFrom(*t);
+        sym = createPlaceholderSymbol(name.val());
+        newT->insertUnchecked(p, sz, h, sym);
+        if (!concurrent)
+          tables.clear();
+        tables.push_back(std::move(nt));
+        table.store(newT, std::memory_order_release);
+        return sym;
+      }
+
+      sym = createPlaceholderSymbol(name.val());
+      b.data = p;
+      b.size = sz;
+      b.hash = h;
+      b.sym.store(sym, std::memory_order_release);
+      ++t->count;
+      return sym;
+    }
+    if (b.hash == h && b.size == sz &&
+        (sz == 0 || b.data == p || std::memcmp(b.data, p, sz) == 0))
+      return sym;
+  }
+}
+
+void SymbolTable::Shard::set(CachedHashStringRef name, Symbol *sym) {
+  uint32_t h = name.hash();
+  const char *p = name.data();
+  uint32_t sz = name.size();
+  Table *t = table.load(std::memory_order_relaxed);
+  if (!t) {
+    auto nt = std::make_unique<Table>(64);
+    t = nt.get();
+    t->insertUnchecked(p, sz, h, sym);
+    tables.push_back(std::move(nt));
+    table.store(t, std::memory_order_release);
+    return;
+  }
+
+  uint32_t mask = t->mask;
+  Bucket *buckets = t->buckets.get();
+  for (uint32_t idx = h & mask;; idx = (idx + 1) & mask) {
+    Bucket &b = buckets[idx];
+    Symbol *cur = b.sym.load(std::memory_order_relaxed);
+    if (!cur) {
+      uint32_t numBuckets = mask + 1;
+      if ((t->count + 1) * 8 >= numBuckets * 5) {
+        auto nt = std::make_unique<Table>(numBuckets * 2);
+        Table *newT = nt.get();
+        newT->rehashFrom(*t);
+        newT->insertUnchecked(p, sz, h, sym);
+        tables.clear();
+        tables.push_back(std::move(nt));
+        table.store(newT, std::memory_order_release);
+        return;
+      }
+      b.data = p;
+      b.size = sz;
+      b.hash = h;
+      b.sym.store(sym, std::memory_order_relaxed);
+      ++t->count;
+      return;
+    }
+    if (b.hash == h && b.size == sz &&
+        (sz == 0 || b.data == p || std::memcmp(b.data, p, sz) == 0)) {
+      b.sym.store(sym, std::memory_order_relaxed);
+      return;
+    }
+  }
+}
+
+Symbol *SymbolTable::intern(CachedHashStringRef name) {
+  return getShard(name).intern(name, concurrent);
 }
 
 // This variant of addSymbol is used by BinaryFile::parse to check duplicate
@@ -119,7 +221,7 @@ Symbol *SymbolTable::addAndCheckDuplicate(const Defined &newSym) {
 Symbol *SymbolTable::find(StringRef name) {
   assert(!concurrent && "find() must not run while workers intern symbols");
   CachedHashStringRef key(name);
-  Symbol *sym = getShard(key).map.lookup(key);
+  Symbol *sym = getShard(key).lookup(key);
   return sym && sym->inserted ? sym : nullptr;
 }
 
