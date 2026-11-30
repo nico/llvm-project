@@ -102,12 +102,6 @@ InputSection::InputSection(ObjFile &file, const ELF64LE::Shdr &hdr,
 
 ObjFile *InputSection::getFile() const { return cast<ObjFile>(file); }
 
-size_t InputSection::getSize() const {
-  if (auto *s = dyn_cast<SyntheticSection>(this))
-    return s->getSize();
-  return size;
-}
-
 // Read the Elf_Chdr at the start of `in`. Return its size, or 0 if truncated.
 static size_t readChdr(const InputSection &sec, ArrayRef<uint8_t> in,
                        ELF64LE::Chdr &hdr) {

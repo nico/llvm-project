@@ -1468,6 +1468,7 @@ void Writer::resolveShfLinkOrder() {
         llvm::stable_sort(sections, compareByFilePosition);
         for (int i = 0, n = sections.size(); i != n; ++i)
           *scriptSections[i] = sections[i];
+        ctx.script->invalidateSectionLayoutCache(sec);
       }
     }
   }
@@ -1528,7 +1529,7 @@ void Writer::finalizeAddressDependentContent() {
     randomizeSectionPadding(ctx);
   if (ctx.arg.branchToBranch)
     ctx.target->relaxCFIJumpTables();
-  ctx.script->assignAddresses();
+  ctx.script->assignAddresses(/*cacheLayouts=*/true);
 
   // .ARM.exidx and SHF_LINK_ORDER do not require precise addresses, but they
   // do require the relative addresses of OutputSections because linker scripts
@@ -1559,15 +1560,24 @@ void Writer::finalizeAddressDependentContent() {
       break;
     }
 
+    if (changed)
+      ctx.script->invalidateSectionLayoutCache();
+
     if (ctx.arg.fixCortexA53Errata843419) {
       if (changed)
-        ctx.script->assignAddresses();
-      changed |= a64p.createFixes();
+        ctx.script->assignAddresses(/*cacheLayouts=*/true);
+      if (a64p.createFixes()) {
+        changed = true;
+        ctx.script->invalidateSectionLayoutCache();
+      }
     }
     if (ctx.arg.fixCortexA8) {
       if (changed)
-        ctx.script->assignAddresses();
-      changed |= a32p.createFixes();
+        ctx.script->assignAddresses(/*cacheLayouts=*/true);
+      if (a32p.createFixes()) {
+        changed = true;
+        ctx.script->invalidateSectionLayoutCache();
+      }
     }
 
     finalizeSynthetic(ctx, ctx.in.got.get());
@@ -1619,7 +1629,7 @@ void Writer::finalizeAddressDependentContent() {
       changed |= ctx.in.ehFrameHdr->updateAllocSize(ctx);
 
     std::pair<const OutputSection *, const Defined *> changes =
-        ctx.script->assignAddresses();
+        ctx.script->assignAddresses(/*cacheLayouts=*/true);
     if (!changed) {
       // Some symbols may be dependent on section addresses. When we break the
       // loop, the symbol values are finalized because a previous
@@ -1681,6 +1691,7 @@ void Writer::finalizeAddressDependentContent() {
   // Sizes are no longer allowed to grow, so all allowable spills have been
   // taken. Remove any leftover potential spills.
   ctx.script->erasePotentialSpillSections();
+  ctx.script->invalidateSectionLayoutCache();
 }
 
 // If Input Sections have been shrunk (basic block sections) then

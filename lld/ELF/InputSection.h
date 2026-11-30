@@ -464,6 +464,12 @@ public:
   }
 };
 
+inline size_t InputSection::getSize() const {
+  if (LLVM_UNLIKELY(kind() == Synthetic))
+    return static_cast<const SyntheticSection *>(this)->getSize();
+  return size;
+}
+
 inline bool isStaticRelSecType(uint32_t type) {
   return type == llvm::ELF::SHT_RELA || type == llvm::ELF::SHT_CREL ||
          type == llvm::ELF::SHT_REL;
