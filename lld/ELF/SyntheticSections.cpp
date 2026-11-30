@@ -2037,6 +2037,142 @@ void SymbolTableBaseSection::finalizeContents() {
 // global, or a thunk/errata patch added later). Move these after the per-file
 // groups, behind the synthetic STT_FILE synthSttFileSym.
 void SymbolTableBaseSection::sortSymTabSymbols() {
+  // Fast path: demoteAndCopyLocalSymbols() populates symbols[0..firstGlobalIdx)
+  // file-by-file, so locals are normally already grouped by file with no
+  // non-local entries. Verify that property and, if it holds, keep
+  // [0..firstGlobalIdx) in place and partition only [firstGlobalIdx..end).
+  if (symbols.size() >= 4096) {
+    const size_t n = symbols.size();
+    bool localsGrouped = true;
+
+    if (firstGlobalIdx > 0) {
+      const size_t chunkSize = std::max<size_t>(
+          4096, divideCeil(firstGlobalIdx, ctx.arg.threadCount * 4));
+      const size_t numChunks = divideCeil(firstGlobalIdx, chunkSize);
+      struct LocalChunk {
+        bool ok = true;
+        SmallVector<InputFile *, 32> fileRuns;
+      };
+      std::vector<LocalChunk> chunks(numChunks);
+      parallelFor(0, numChunks, [&](size_t c) {
+        size_t begin = c * chunkSize;
+        size_t end = std::min(begin + chunkSize, firstGlobalIdx);
+        LocalChunk &ch = chunks[c];
+        InputFile *prev = nullptr;
+        bool hasPrev = false;
+        for (size_t i = begin; i != end; ++i) {
+          Symbol *sym = symbols[i].sym;
+          if (!sym->isLocal() || sym == synthSttFileSym) {
+            ch.ok = false;
+            return;
+          }
+          if (!hasPrev || sym->file != prev) {
+            hasPrev = true;
+            prev = sym->file;
+            ch.fileRuns.push_back(prev);
+          }
+        }
+      });
+
+      size_t totalRuns = 0;
+      for (const LocalChunk &ch : chunks) {
+        if (!ch.ok) {
+          localsGrouped = false;
+          break;
+        }
+        totalRuns += ch.fileRuns.size();
+      }
+      DenseSet<InputFile *> seenFiles;
+      if (localsGrouped)
+        seenFiles.reserve(totalRuns);
+      InputFile *prev = nullptr;
+      bool hasPrev = false;
+      for (const LocalChunk &ch : chunks) {
+        if (!localsGrouped)
+          break;
+        for (InputFile *f : ch.fileRuns) {
+          if (!hasPrev || f != prev) {
+            hasPrev = true;
+            prev = f;
+            if (!seenFiles.insert(f).second) {
+              localsGrouped = false;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    if (localsGrouped) {
+      const size_t globalPart = n - firstGlobalIdx;
+      const size_t chunkSize = std::max<size_t>(
+          4096, divideCeil(globalPart, ctx.arg.threadCount * 4));
+      const size_t numChunks = divideCeil(globalPart, chunkSize);
+      struct GlobalChunk {
+        SmallVector<SymbolTableEntry, 0> localized;
+        SmallVector<SymbolTableEntry, 0> globals;
+        SymbolTableEntry fileEntry{};
+        bool foundFileEntry = false;
+        size_t localizedOff = 0;
+        size_t globalsOff = 0;
+      };
+      std::vector<GlobalChunk> chunks(numChunks);
+      parallelFor(0, numChunks, [&](size_t c) {
+        size_t begin = firstGlobalIdx + c * chunkSize;
+        size_t end = std::min(begin + chunkSize, n);
+        GlobalChunk &ch = chunks[c];
+        for (size_t i = begin; i != end; ++i) {
+          const SymbolTableEntry &s = symbols[i];
+          if (!s.sym->isLocal())
+            ch.globals.push_back(s);
+          else if (s.sym == synthSttFileSym) {
+            ch.fileEntry = s;
+            ch.foundFileEntry = true;
+          } else {
+            ch.localized.push_back(s);
+          }
+        }
+      });
+
+      size_t totalLocalized = 0;
+      size_t totalGlobals = 0;
+      SymbolTableEntry fileEntry{};
+      bool foundFile = false;
+      for (GlobalChunk &ch : chunks) {
+        ch.localizedOff = totalLocalized;
+        totalLocalized += ch.localized.size();
+        ch.globalsOff = totalGlobals;
+        totalGlobals += ch.globals.size();
+        if (ch.foundFileEntry) {
+          fileEntry = ch.fileEntry;
+          foundFile = true;
+        }
+      }
+
+      if ((synthSttFileSym && foundFile) ||
+          (!synthSttFileSym && totalLocalized == 0)) {
+        size_t pos = firstGlobalIdx;
+        if (synthSttFileSym) {
+          symbols[pos++] = fileEntry;
+          const size_t locBase = pos;
+          const size_t globBase = pos + totalLocalized;
+          parallelFor(0, numChunks, [&](size_t c) {
+            const GlobalChunk &ch = chunks[c];
+            if (!ch.localized.empty())
+              std::copy(ch.localized.begin(), ch.localized.end(),
+                        symbols.data() + locBase + ch.localizedOff);
+            if (!ch.globals.empty())
+              std::copy(ch.globals.begin(), ch.globals.end(),
+                        symbols.data() + globBase + ch.globalsOff);
+          });
+          pos = globBase;
+        }
+        getParent()->info = pos + 1;
+        return;
+      }
+    }
+  }
+
   MapVector<InputFile *, SmallVector<SymbolTableEntry, 0>> fileToLocals;
   SmallVector<SymbolTableEntry, 0> localized, globals;
   SymbolTableEntry fileEntry{};
