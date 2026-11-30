@@ -447,6 +447,8 @@ static InputFile *processFile(std::optional<MemoryBufferRef> buffer,
                             path + ": failed to parse archive");
 
       file = make<ArchiveFile>(std::move(archive), isForceHidden);
+      if (readAhead)
+        file->setMemberBuffers(std::move(readAhead->memberBuffers));
 
       if (tar && file->getArchive().isThin())
         saveThinArchiveToRepro(file);
@@ -512,7 +514,7 @@ static InputFile *processFile(std::optional<MemoryBufferRef> buffer,
       if (readFile(path)) {
         Error e = Error::success();
         for (const object::Archive::Child &c : file->getArchive().children(e)) {
-          Expected<MemoryBufferRef> mb = c.getMemoryBufferRef();
+          Expected<MemoryBufferRef> mb = file->getMemberBuffer(c);
           if (!mb) {
             // We used to create broken repro tarballs that only included those
             // object files from thin archives that ended up being used.

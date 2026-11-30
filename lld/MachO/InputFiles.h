@@ -444,6 +444,14 @@ public:
   explicit ArchiveFile(std::unique_ptr<llvm::object::Archive> &&file,
                        bool forceHidden);
   void addLazySymbols();
+  // The contents of a member. A member of a thin archive is a file of its
+  // own; it is opened the first time it is asked for, unless a reader thread
+  // has done that already, see ReadAheadArchive::memberBuffers.
+  Expected<MemoryBufferRef>
+  getMemberBuffer(const llvm::object::Archive::Child &c);
+  void setMemberBuffers(llvm::DenseMap<uint64_t, MemoryBufferRef> buffers) {
+    memberBuffers = std::move(buffers);
+  }
   // With deferParse, the member is handed to parseLater() rather than parsed
   // right away.
   void fetch(const llvm::object::Archive::Symbol &, bool deferParse = false);
@@ -462,6 +470,8 @@ private:
   // which address offsets have been fetched already.
   llvm::DenseSet<uint64_t> seen;
   llvm::DenseSet<uint64_t> seenLazy;
+  // The members of a thin archive that have been opened, by member offset.
+  llvm::DenseMap<uint64_t, MemoryBufferRef> memberBuffers;
   // Load all symbols with hidden visibility (-load_hidden).
   bool forceHidden;
 };
@@ -510,11 +520,14 @@ void parsePendingObjects();
 void startReadingAhead(std::vector<StringRef> paths);
 void stopReadingAhead();
 // The reader threads also parse the archives they open (their symbol tables
-// and member headers), and with -ObjC find the members that flag pulls in;
-// this returns that for the archive that readFile() returned `mbref` for, if
-// it was one of them.
+// and member headers), open the members of thin archives, and with -ObjC find
+// the members that flag pulls in; this returns that for the archive that
+// readFile() returned `mbref` for, if it was one of them.
 struct ReadAheadArchive {
   std::unique_ptr<llvm::object::Archive> archive;
+  // For a thin archive, the contents of the members that could be opened, by
+  // member offset. See ArchiveFile::getMemberBuffer().
+  llvm::DenseMap<uint64_t, MemoryBufferRef> memberBuffers;
   // Whether the -ObjC scan was done. If so, objcSymbols are the archive's
   // symbols that name an ObjC class, in symbol table order, and objcMembers
   // its members with an ObjC section, in member order.

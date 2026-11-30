@@ -397,32 +397,41 @@ private:
     std::optional<ReadAheadArchive> archive;
   };
 
-  // The -ObjC scan of an archive: which members the flag loads. This looks
-  // at every member's header, which is the expensive part of processing an
-  // archive. Not done if a member can't be read (a thin archive with a
-  // missing member): the driver then does it and reports the problem.
-  static void scanForObjC(ReadAheadArchive &ra) {
+  // Reads the members of an archive, which is the expensive part of
+  // processing one. The members of a thin archive are files of their own:
+  // the driver turns every one of them into a lazy object file, so open them
+  // all here and keep their contents for it. With -ObjC, also find the
+  // members that flag loads, which looks at every member's header; that scan
+  // is not done if a member can't be read (a thin archive with a missing
+  // member): the driver then does it and reports the problem.
+  static void readMembers(ReadAheadArchive &ra) {
     object::Archive &archive = *ra.archive;
-    if (archive.hasSymbolTable())
+    bool scanForObjC = config->forceLoadObjC && !config->readWorkers;
+    if (!archive.isThin() && !scanForObjC)
+      return;
+    if (scanForObjC && archive.hasSymbolTable())
       for (const object::Archive::Symbol &sym : archive.symbols())
         if (sym.getName().starts_with(objc::symbol_names::klass))
           ra.objcSymbols.push_back(sym);
+    bool readAll = true;
     Error e = Error::success();
     for (const object::Archive::Child &c : archive.children(e)) {
       Expected<MemoryBufferRef> mb = c.getMemoryBufferRef();
       if (!mb) {
         consumeError(mb.takeError());
-        consumeError(std::move(e));
-        return;
+        readAll = false;
+        continue;
       }
-      if (hasObjCSection(*mb))
+      if (archive.isThin())
+        ra.memberBuffers.try_emplace(c.getChildOffset(), *mb);
+      if (scanForObjC && hasObjCSection(*mb))
         ra.objcMembers.push_back(c);
     }
     if (e) {
       consumeError(std::move(e));
       return;
     }
-    ra.scannedForObjC = true;
+    ra.scannedForObjC = scanForObjC && readAll;
   }
   // Reader t opens the slots i with i % numReaders == t. The kernel
   // serializes parts of open(), so more threads open files faster only up to
@@ -460,8 +469,7 @@ private:
                     object::Archive::create(*slice)) {
               slot.archive.emplace();
               slot.archive->archive = std::move(*archive);
-              if (config->forceLoadObjC && !config->readWorkers)
-                scanForObjC(*slot.archive);
+              readMembers(*slot.archive);
             } else {
               consumeError(archive.takeError());
             }
@@ -2992,7 +3000,7 @@ void ArchiveFile::addLazySymbols() {
     // Ignore the I/O error here - will be reported later. An archive with no
     // members at all has nothing to check against.
     if (!err && child != file->child_end()) {
-      Expected<MemoryBufferRef> mbOrErr = child->getMemoryBufferRef();
+      Expected<MemoryBufferRef> mbOrErr = getMemberBuffer(*child);
       if (!mbOrErr) {
         llvm::consumeError(mbOrErr.takeError());
       } else if (identify_magic(mbOrErr->getBuffer()) ==
@@ -3124,10 +3132,25 @@ void ArchiveFile::fetch(const object::Archive::Symbol &sym, bool deferParse) {
           toMachOString(symCopy) + ": " + toString(std::move(e)));
 }
 
+Expected<MemoryBufferRef>
+ArchiveFile::getMemberBuffer(const object::Archive::Child &c) {
+  // Only worth remembering if getting it means opening a file. And it has to
+  // be remembered then: the archive keeps every buffer it opens.
+  if (!file->isThin())
+    return c.getMemoryBufferRef();
+  auto it = memberBuffers.find(c.getChildOffset());
+  if (it != memberBuffers.end())
+    return it->second;
+  Expected<MemoryBufferRef> mb = c.getMemoryBufferRef();
+  if (mb)
+    memberBuffers.try_emplace(c.getChildOffset(), *mb);
+  return mb;
+}
+
 Expected<InputFile *>
 ArchiveFile::childToObjectFile(const llvm::object::Archive::Child &c,
                                bool lazy, bool deferParse) {
-  Expected<MemoryBufferRef> mb = c.getMemoryBufferRef();
+  Expected<MemoryBufferRef> mb = getMemberBuffer(c);
   if (!mb)
     return mb.takeError();
 
