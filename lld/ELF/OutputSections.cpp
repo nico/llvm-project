@@ -105,7 +105,8 @@ static bool canMergeToProgbits(Ctx &ctx, unsigned type) {
 // 3. Call commitSection(isec).
 void OutputSection::recordSection(InputSectionBase *isec) {
   partition = isec->partition;
-  isec->parent = this;
+  if (isec->parent != this)
+    isec->parent = this;
   if (commands.empty() || !isa<InputSectionDescription>(commands.back()))
     commands.push_back(make<InputSectionDescription>(""));
   auto *isd = cast<InputSectionDescription>(commands.back());
@@ -164,7 +165,8 @@ void OutputSection::commitSection(InputSection *isec) {
                      << utohexstr(flags, true);
   }
 
-  isec->parent = this;
+  if (isec->parent != this)
+    isec->parent = this;
   uint64_t andMask = 0;
   if (ctx.arg.emachine == EM_ARM)
     andMask |= (uint64_t)SHF_ARM_PURECODE;
@@ -209,6 +211,107 @@ void OutputSection::finalizeInputSections() {
     auto *isd = dyn_cast<InputSectionDescription>(cmd);
     if (!isd)
       continue;
+    if (ctx.arg.threadCount > 1 && isd->sectionBases.size() >= 4096 &&
+        !isa<MergeInputSection>(isd->sectionBases[0])) {
+      auto *first = cast<InputSection>(isd->sectionBases[0]);
+      bool firstOk =
+          ((!hasInputSections && !typeIsSet) || type == first->type) &&
+          (!hasInputSections || ((flags ^ first->flags) & SHF_TLS) == 0);
+      if (firstOk) {
+        const size_t n = isd->sectionBases.size();
+        const uint32_t expectedType =
+            (!hasInputSections && !typeIsSet) ? first->type : type;
+        const uint64_t expectedTls =
+            (hasInputSections ? flags : first->flags) & SHF_TLS;
+        const uint64_t expectedEntsize =
+            hasInputSections ? entsize : first->entsize;
+
+        isd->sections.resize_for_overwrite(n);
+        const size_t chunkSize =
+            std::max<size_t>(4096, divideCeil(n, ctx.arg.threadCount * 4));
+        const size_t numChunks = divideCeil(n, chunkSize);
+        struct ChunkRes {
+          bool hasMerge = false;
+          bool hasMismatch = false;
+          bool sameEntsize = true;
+          uint32_t maxAlign = 1;
+          uint64_t orFlags = 0;
+          uint64_t andFlags = ~uint64_t(0);
+        };
+        SmallVector<ChunkRes, 0> results(numChunks);
+        InputSectionBase *const *bases = isd->sectionBases.data();
+        InputSection **secs = isd->sections.data();
+        parallelFor(0, numChunks, [&](size_t c) {
+          size_t begin = c * chunkSize;
+          size_t end = std::min(begin + chunkSize, n);
+          ChunkRes r;
+          for (size_t i = begin; i != end; ++i) {
+            InputSectionBase *s = bases[i];
+            if (LLVM_UNLIKELY(isa<MergeInputSection>(s))) {
+              r.hasMerge = true;
+              results[c] = r;
+              return;
+            }
+            auto *isec = cast<InputSection>(s);
+            secs[i] = isec;
+            if (isec->parent != this)
+              isec->parent = this;
+            if (LLVM_UNLIKELY(isec->type != expectedType ||
+                              (isec->flags & SHF_TLS) != expectedTls))
+              r.hasMismatch = true;
+            r.orFlags |= isec->flags;
+            r.andFlags &= isec->flags;
+            if (isec->addralign > r.maxAlign)
+              r.maxAlign = isec->addralign;
+            if (isec->entsize != expectedEntsize)
+              r.sameEntsize = false;
+          }
+          results[c] = r;
+        });
+
+        bool hasMerge = false, hasMismatch = false, sameEntsize = true;
+        uint32_t maxAlign = 1;
+        uint64_t orFlags = 0, andFlags = ~uint64_t(0);
+        for (const ChunkRes &r : results) {
+          hasMerge |= r.hasMerge;
+          hasMismatch |= r.hasMismatch;
+          sameEntsize &= r.sameEntsize;
+          maxAlign = std::max(maxAlign, r.maxAlign);
+          orFlags |= r.orFlags;
+          andFlags &= r.andFlags;
+        }
+        if (!hasMerge) {
+          isd->sectionBases.clear();
+          if (hasMismatch) {
+            for (InputSection *s : isd->sections)
+              commitSection(s);
+          } else {
+            uint64_t andMask = 0;
+            if (ctx.arg.emachine == EM_ARM)
+              andMask |= (uint64_t)SHF_ARM_PURECODE;
+            if (ctx.arg.emachine == EM_AARCH64)
+              andMask |= (uint64_t)SHF_AARCH64_PURECODE;
+            uint64_t orMask = ~andMask;
+            if (!hasInputSections) {
+              if (!typeIsSet)
+                type = expectedType;
+              hasInputSections = true;
+              entsize = sameEntsize ? expectedEntsize : 0;
+              flags = (andFlags & andMask) | (orFlags & orMask);
+            } else {
+              entsize = sameEntsize ? entsize : 0;
+              flags =
+                  ((flags & andFlags) & andMask) | ((flags | orFlags) & orMask);
+            }
+            if (nonAlloc)
+              flags &= ~(uint64_t)SHF_ALLOC;
+            addralign = std::max(addralign, maxAlign);
+          }
+          continue;
+        }
+        isd->sections.clear();
+      }
+    }
     isd->sections.reserve(isd->sectionBases.size());
     for (InputSectionBase *s : isd->sectionBases) {
       MergeInputSection *ms = dyn_cast<MergeInputSection>(s);
