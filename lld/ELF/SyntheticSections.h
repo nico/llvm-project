@@ -393,6 +393,14 @@ class StringTableSection final : public SyntheticSection {
 public:
   StringTableSection(Ctx &, StringRef name, bool dynamic);
   unsigned addString(StringRef s, bool hashIt = true);
+  std::pair<size_t, size_t> reserveStrings(size_t numStrings, size_t bytes) {
+    size_t strIdx = strings.size();
+    size_t byteOff = size;
+    strings.resize_for_overwrite(strIdx + numStrings);
+    size += bytes;
+    return {strIdx, byteOff};
+  }
+  StringRef *getStringsData() { return strings.data(); }
   void writeTo(uint8_t *buf) override;
   size_t getSize() const override { return size; }
   bool isDynamic() const { return dynamic; }
@@ -646,6 +654,7 @@ public:
   void finalizeContents() override;
   size_t getSize() const override { return getNumSymbols() * entsize; }
   void addSymbol(Symbol *sym);
+  void addSymbolsParallel(ArrayRef<SmallVector<Symbol *, 0>> chunks);
   void maybeAddSttFile();
   void markGlobalPart() { firstGlobalIdx = symbols.size(); }
   size_t getNumSymbols() const { return symbols.size() + 1; }

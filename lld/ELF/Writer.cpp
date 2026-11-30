@@ -472,23 +472,28 @@ static void demoteAndCopyLocalSymbols(Ctx &ctx) {
         symsVec[i].push_back(b);
     }
   });
-  for (size_t i = 0, e = ctx.objectFiles.size(); i != e; ++i) {
-    // For -r, synthesize an STT_FILE named after the input file for an input
-    // that contributes local symbols but no STT_FILE, so that its symbols are
-    // not attributed to another file's STT_FILE (matching GNU ld).
-    // --discard-all discards STT_FILE symbols.
-    auto &syms = symsVec[i];
-    if (ctx.arg.relocatable && ctx.arg.discard != DiscardPolicy::All &&
-        !syms.empty() &&
-        llvm::none_of(syms, [](Symbol *s) { return s->isFile(); })) {
-      InputFile *file = ctx.objectFiles[i];
-      ctx.in.symTab->addSymbol(
-          makeDefined(file, sys::path::filename(file->getName()), STB_LOCAL,
-                      /*stOther=*/0, STT_FILE, /*value=*/0,
-                      /*size=*/0, nullptr));
+  if (!ctx.in.symTab)
+    return;
+  if (ctx.arg.relocatable && ctx.arg.discard != DiscardPolicy::All) {
+    for (size_t i = 0, e = ctx.objectFiles.size(); i != e; ++i) {
+      // For -r, synthesize an STT_FILE named after the input file for an input
+      // that contributes local symbols but no STT_FILE, so that its symbols are
+      // not attributed to another file's STT_FILE (matching GNU ld).
+      // --discard-all discards STT_FILE symbols.
+      auto &syms = symsVec[i];
+      if (!syms.empty() &&
+          llvm::none_of(syms, [](Symbol *s) { return s->isFile(); })) {
+        InputFile *file = ctx.objectFiles[i];
+        ctx.in.symTab->addSymbol(
+            makeDefined(file, sys::path::filename(file->getName()), STB_LOCAL,
+                        /*stOther=*/0, STT_FILE, /*value=*/0,
+                        /*size=*/0, nullptr));
+      }
+      for (Symbol *sym : syms)
+        ctx.in.symTab->addSymbol(sym);
     }
-    for (Symbol *sym : syms)
-      ctx.in.symTab->addSymbol(sym);
+  } else {
+    ctx.in.symTab->addSymbolsParallel({symsVec.get(), ctx.objectFiles.size()});
   }
 }
 
@@ -2035,22 +2040,63 @@ template <class ELFT> void Writer<ELFT>::finalizeSections() {
       ctx.in.symTab->markGlobalPart();
     // Now that we have defined all possible global symbols including linker-
     // synthesized ones. Visit all symbols to give the finishing touches.
-    for (Symbol *sym : ctx.symtab->getSymbols()) {
-      if (!sym->isUsedInRegularObj || !includeInSymtab(ctx, *sym))
-        continue;
-      if (!ctx.arg.relocatable)
-        sym->binding = sym->computeBinding(ctx);
-      if (ctx.in.symTab &&
-          (!ctx.arg.retainSymbols || retainKeepsInSymtab(ctx, *sym)))
-        ctx.in.symTab->addSymbol(sym);
+    ArrayRef<Symbol *> allSyms = ctx.symtab->getSymbols();
+    if (ctx.arg.threadCount > 1 && allSyms.size() >= 4096) {
+      const size_t chunkSize = std::max<size_t>(
+          4096, divideCeil(allSyms.size(), ctx.arg.threadCount * 4));
+      const size_t numChunks = divideCeil(allSyms.size(), chunkSize);
+      SmallVector<SmallVector<Symbol *, 0>, 0> symChunks(numChunks);
+      SmallVector<SmallVector<Symbol *, 0>, 0> dynChunks(numChunks);
+      const bool relocatable = ctx.arg.relocatable;
+      const bool hasSymTab = ctx.in.symTab != nullptr;
+      const bool hasRetain = static_cast<bool>(ctx.arg.retainSymbols);
+      parallelFor(0, numChunks, [&](size_t c) {
+        size_t begin = c * chunkSize;
+        size_t end = std::min(begin + chunkSize, allSyms.size());
+        auto &sc = symChunks[c];
+        auto &dc = dynChunks[c];
+        for (size_t i = begin; i != end; ++i) {
+          Symbol *sym = allSyms[i];
+          if (!sym->isUsedInRegularObj || !includeInSymtab(ctx, *sym))
+            continue;
+          if (!relocatable)
+            sym->binding = sym->computeBinding(ctx);
+          if (hasSymTab && (!hasRetain || retainKeepsInSymtab(ctx, *sym)))
+            sc.push_back(sym);
+          // computeBinding might localize a symbol that was considered exported
+          // but then synthesized as hidden (e.g. _DYNAMIC).
+          if ((sym->isExported || sym->isPreemptible) && !sym->isLocal())
+            dc.push_back(sym);
+        }
+      });
+      if (ctx.in.symTab)
+        ctx.in.symTab->addSymbolsParallel(symChunks);
+      for (const auto &dc : dynChunks) {
+        for (Symbol *sym : dc) {
+          ctx.in.dynSymTab->addSymbol(sym);
+          if (auto *file = dyn_cast<SharedFile>(sym->file))
+            if (file->isNeeded && !sym->isUndefined())
+              addVerneed(ctx, *sym);
+        }
+      }
+    } else {
+      for (Symbol *sym : allSyms) {
+        if (!sym->isUsedInRegularObj || !includeInSymtab(ctx, *sym))
+          continue;
+        if (!ctx.arg.relocatable)
+          sym->binding = sym->computeBinding(ctx);
+        if (ctx.in.symTab &&
+            (!ctx.arg.retainSymbols || retainKeepsInSymtab(ctx, *sym)))
+          ctx.in.symTab->addSymbol(sym);
 
-      // computeBinding might localize a symbol that was considered exported
-      // but then synthesized as hidden (e.g. _DYNAMIC).
-      if ((sym->isExported || sym->isPreemptible) && !sym->isLocal()) {
-        ctx.in.dynSymTab->addSymbol(sym);
-        if (auto *file = dyn_cast<SharedFile>(sym->file))
-          if (file->isNeeded && !sym->isUndefined())
-            addVerneed(ctx, *sym);
+        // computeBinding might localize a symbol that was considered exported
+        // but then synthesized as hidden (e.g. _DYNAMIC).
+        if ((sym->isExported || sym->isPreemptible) && !sym->isLocal()) {
+          ctx.in.dynSymTab->addSymbol(sym);
+          if (auto *file = dyn_cast<SharedFile>(sym->file))
+            if (file->isNeeded && !sym->isUndefined())
+              addVerneed(ctx, *sym);
+        }
       }
     }
     if (ctx.in.symTab && !ctx.arg.relocatable)

@@ -2225,6 +2225,87 @@ void SymbolTableBaseSection::addSymbol(Symbol *b) {
   symbols.push_back({b, strTabSec.addString(b->getName(), false)});
 }
 
+void SymbolTableBaseSection::addSymbolsParallel(
+    ArrayRef<SmallVector<Symbol *, 0>> chunks) {
+  if (chunks.empty())
+    return;
+  const size_t numGroups =
+      std::min<size_t>(chunks.size(), std::max<size_t>(1, ctx.arg.threadCount * 4));
+  const size_t groupSize = divideCeil(chunks.size(), numGroups);
+
+  struct GroupInfo {
+    size_t numSyms = 0;
+    size_t numNonEmpty = 0;
+    size_t strBytes = 0;
+    size_t symOff = 0;
+    size_t strIdxOff = 0;
+    size_t strByteOff = 0;
+  };
+  SmallVector<GroupInfo, 0> groups(numGroups);
+
+  parallelFor(0, numGroups, [&](size_t g) {
+    size_t cBegin = g * groupSize;
+    size_t cEnd = std::min(cBegin + groupSize, chunks.size());
+    size_t nSyms = 0, nNonEmpty = 0, bytes = 0;
+    for (size_t c = cBegin; c < cEnd; ++c) {
+      const auto &v = chunks[c];
+      nSyms += v.size();
+      for (Symbol *b : v) {
+        size_t sz = b->getName().size();
+        if (sz != 0) {
+          ++nNonEmpty;
+          bytes += sz + 1;
+        }
+      }
+    }
+    groups[g].numSyms = nSyms;
+    groups[g].numNonEmpty = nNonEmpty;
+    groups[g].strBytes = bytes;
+  });
+
+  size_t totalSyms = 0, totalNonEmpty = 0, totalStrBytes = 0;
+  for (GroupInfo &gi : groups) {
+    gi.symOff = totalSyms;
+    totalSyms += gi.numSyms;
+    gi.strIdxOff = totalNonEmpty;
+    totalNonEmpty += gi.numNonEmpty;
+    gi.strByteOff = totalStrBytes;
+    totalStrBytes += gi.strBytes;
+  }
+  if (totalSyms == 0)
+    return;
+
+  const size_t baseSym = symbols.size();
+  symbols.resize_for_overwrite(baseSym + totalSyms);
+  std::pair<size_t, size_t> strBase =
+      strTabSec.reserveStrings(totalNonEmpty, totalStrBytes);
+  const size_t baseStrIdx = strBase.first;
+  const size_t baseByteOff = strBase.second;
+  StringRef *const strDstBase = strTabSec.getStringsData();
+
+  parallelFor(0, numGroups, [&](size_t g) {
+    size_t cBegin = g * groupSize;
+    size_t cEnd = std::min(cBegin + groupSize, chunks.size());
+    const GroupInfo &gi = groups[g];
+    SymbolTableEntry *symDst = symbols.data() + baseSym + gi.symOff;
+    StringRef *strDst = strDstBase + baseStrIdx + gi.strIdxOff;
+    size_t curOff = baseByteOff + gi.strByteOff;
+    for (size_t c = cBegin; c < cEnd; ++c) {
+      for (Symbol *b : chunks[c]) {
+        assert(this->type != SHT_DYNSYM || !b->isLocal());
+        StringRef name = b->getName();
+        size_t off = 0;
+        if (!name.empty()) {
+          off = curOff;
+          curOff += name.size() + 1;
+          *strDst++ = name;
+        }
+        *symDst++ = {b, off};
+      }
+    }
+  });
+}
+
 size_t SymbolTableBaseSection::getSymbolIndex(const Symbol &sym) {
   if (this == ctx.in.dynSymTab.get())
     return sym.dynsymIndex.load(std::memory_order_relaxed);
