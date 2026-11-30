@@ -49,6 +49,8 @@ std::optional<MemoryBufferRef> readFile(Ctx &, StringRef path);
 // Add symbols in File to the symbol table.
 void parseFile(Ctx &, InputFile *file);
 void parseFiles(Ctx &, const SmallVector<std::unique_ptr<InputFile>, 0> &);
+void collectKeptComdatGroups(
+    Ctx &, llvm::DenseMap<llvm::CachedHashStringRef, const InputFile *> &out);
 
 // The root class of input files.
 class InputFile {
@@ -299,17 +301,17 @@ public:
 
   void initDwarf();
 
-  void collectComdatGroups(
-      llvm::SmallVectorImpl<std::pair<uint32_t, llvm::CachedHashStringRef>>
-          &sigs);
-  void initSectionsAndLocalSyms(
-      ArrayRef<std::pair<uint32_t, llvm::CachedHashStringRef>> comdatSigs = {});
+  void collectComdatGroups();
+  void initSectionsAndLocalSyms();
   void postParse();
   void importCmseSymbols();
+
+  ArrayRef<uint32_t> getKeptGroups() const { return keptGroups; }
 
   bool ignoreComdats = false;
 
 private:
+  Symbol *getComdatSymbol(const Elf_Shdr &sec, bool intern);
   void initializeSections(const llvm::object::ELFFile<ELFT> &obj);
   Symbol *insertGlobal(size_t i);
   void initializeSymbols(const llvm::object::ELFFile<ELFT> &obj);

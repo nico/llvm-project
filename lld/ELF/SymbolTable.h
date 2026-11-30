@@ -13,6 +13,7 @@
 #include "llvm/ADT/CachedHashString.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/Support/Compiler.h"
+#include "llvm/Support/Threading.h"
 #include <array>
 #include <mutex>
 
@@ -57,6 +58,12 @@ public:
   // Return the symbol named `name`, creating one that is not yet in the symbol
   // table if needed. This is thread-safe while `concurrent` is true.
   Symbol *intern(llvm::CachedHashStringRef name);
+  // Look up an already-interned symbol (including uninserted COMDAT keys)
+  // without locking. Must only be called when `concurrent` is false.
+  Symbol *lookupInterned(llvm::CachedHashStringRef name) const {
+    assert(!concurrent);
+    return shards[name.hash() >> 24].map.lookup(name);
+  }
   // True while worker threads run. The shards are locked only then.
   bool concurrent = false;
 
@@ -77,27 +84,9 @@ public:
   // Set of .so files to not link the same shared object file more than once.
   llvm::DenseMap<llvm::CachedHashStringRef, SharedFile *> soNames;
 
-  // Comdat groups define "link once" sections. If two comdat groups have the
-  // same name, only the earliest one in parse order is linked, and others are
-  // ignored. Sharded by high hash bits for parallel resolution.
-  void insertComdatGroup(llvm::CachedHashStringRef sig, uint64_t order,
-                         const InputFile *file) {
-    ComdatShard &shard = comdatShards[sig.hash() >> 24];
-    std::lock_guard<std::mutex> lock(shard.mu);
-    auto [it, inserted] = shard.map.try_emplace(sig, ComdatEntry{order, file});
-    if (!inserted && order < it->second.order)
-      it->second = {order, file};
-  }
-  uint64_t lookupComdatOrder(llvm::CachedHashStringRef sig) const {
-    const ComdatShard &shard = comdatShards[sig.hash() >> 24];
-    auto it = shard.map.find(sig);
-    return it != shard.map.end() ? it->second.order : UINT64_MAX;
-  }
-  const InputFile *lookupComdatGroup(llvm::CachedHashStringRef sig) const {
-    const ComdatShard &shard = comdatShards[sig.hash() >> 24];
-    auto it = shard.map.find(sig);
-    return it != shard.map.end() ? it->second.file : nullptr;
-  }
+  // Return the prevailing file for a COMDAT group signature. Only populated
+  // lazily on the error diagnostic path for discarded section references.
+  const InputFile *lookupComdatGroup(StringRef sig);
 
   // The Map of __acle_se_<sym>, <sym> pairs found in the input objects.
   // Key is the <sym> name.
@@ -134,15 +123,8 @@ private:
     return shards[key.hash() >> 24];
   }
 
-  struct ComdatEntry {
-    uint64_t order;
-    const InputFile *file;
-  };
-  struct alignas(64) ComdatShard {
-    llvm::DenseMap<llvm::CachedHashStringRef, ComdatEntry> map;
-    std::mutex mu;
-  };
-  std::array<ComdatShard, 256> comdatShards;
+  llvm::once_flag comdatGroupsOnce;
+  llvm::DenseMap<llvm::CachedHashStringRef, const InputFile *> comdatGroups;
 
   // Global symbols in insertion order, which must be deterministic even when
   // cross linking.

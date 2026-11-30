@@ -123,6 +123,12 @@ Symbol *SymbolTable::find(StringRef name) {
   return sym && sym->inserted ? sym : nullptr;
 }
 
+const InputFile *SymbolTable::lookupComdatGroup(StringRef sig) {
+  llvm::call_once(comdatGroupsOnce,
+                  [&] { collectKeptComdatGroups(ctx, comdatGroups); });
+  return comdatGroups.lookup(CachedHashStringRef(sig));
+}
+
 // A version script/dynamic list is only meaningful for a Defined symbol.
 // A CommonSymbol will be converted to a Defined in replaceCommonSymbols().
 // A lazy symbol may be made Defined if an LTO libcall extracts it.

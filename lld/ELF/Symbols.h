@@ -314,7 +314,11 @@ public:
   // A ctx.symAux index used to access GOT/PLT entry indexes. This is allocated
   // in postScanRelocations().
   uint32_t auxIdx = 0;
-  uint32_t dynsymIndex = 0;
+  // Reused during parallel COMDAT resolution (before postScanRelocations) as
+  // an atomic 1-based minimum parseOrder to pick the prevailing COMDAT group
+  // without a separate hash table or locks; reset to 0 by the winning file
+  // before SymbolTableBaseSection::finalizeContents() stores the .dynsym index.
+  std::atomic<uint32_t> dynsymIndex = 0;
 
   // If `file` is SharedFile (for SharedSymbol or copy-relocated Defined), this
   // represents the Verdef index within the input DSO, which will be converted
@@ -359,6 +363,23 @@ public:
   bool hasFlag(uint16_t bit) const {
     assert(llvm::has_single_bit(bit) && "bit must be a power of 2");
     return flags.load(std::memory_order_relaxed) & bit;
+  }
+
+  // Record a COMDAT group candidate with 1-based parseOrder (smaller wins).
+  void claimComdat(uint32_t order) {
+    uint32_t cur = dynsymIndex.load(std::memory_order_relaxed);
+    while (cur == 0 || order < cur)
+      if (dynsymIndex.compare_exchange_weak(cur, order,
+                                            std::memory_order_relaxed,
+                                            std::memory_order_relaxed))
+        break;
+  }
+  // Return true once for the winning 1-based parseOrder and reset to 0.
+  bool takeComdat(uint32_t order) {
+    if (dynsymIndex.load(std::memory_order_relaxed) != order)
+      return false;
+    dynsymIndex.store(0, std::memory_order_relaxed);
+    return true;
   }
 
   bool needsDynReloc() const {

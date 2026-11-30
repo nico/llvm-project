@@ -3544,17 +3544,15 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
   // and do post parse work like checking duplicate symbols in parallel.
   {
     llvm::TimeTraceScope timeScope("Initialize sections");
-    SmallVector<SmallVector<std::pair<uint32_t, CachedHashStringRef>, 0>, 0>
-        comdatSigs(ctx.objectFiles.size());
-    parallelForFineGrained(ctx.objectFiles.size(), [&](size_t i) {
-      cast<ObjFile<ELFT>>(ctx.objectFiles[i])
-          ->collectComdatGroups(comdatSigs[i]);
+    ctx.symtab->concurrent = ctx.arg.threadCount > 1;
+    parallelForEachFineGrained(ctx.objectFiles, [](ELFFileBase *file) {
+      cast<ObjFile<ELFT>>(file)->collectComdatGroups();
     });
     parallelForEach(ctx.bitcodeFiles,
                     [](BitcodeFile *file) { file->collectComdatGroups(); });
-    parallelForFineGrained(ctx.objectFiles.size(), [&](size_t i) {
-      cast<ObjFile<ELFT>>(ctx.objectFiles[i])
-          ->initSectionsAndLocalSyms(comdatSigs[i]);
+    ctx.symtab->concurrent = false;
+    parallelForEachFineGrained(ctx.objectFiles, [](ELFFileBase *file) {
+      cast<ObjFile<ELFT>>(file)->initSectionsAndLocalSyms();
     });
     parallelForEachFineGrained(ctx.objectFiles, [](ELFFileBase *file) {
       cast<ObjFile<ELFT>>(file)->postParse();

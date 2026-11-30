@@ -1411,7 +1411,7 @@ DynamicSection<ELFT>::computeContents() {
     addInt(DT_MIPS_LOCAL_GOTNO, ctx.in.mipsGot->getLocalEntriesNum());
 
     if (const Symbol *b = ctx.in.mipsGot->getFirstGlobalEntry())
-      addInt(DT_MIPS_GOTSYM, b->dynsymIndex);
+      addInt(DT_MIPS_GOTSYM, b->dynsymIndex.load(std::memory_order_relaxed));
     else
       addInt(DT_MIPS_GOTSYM, ctx.in.dynSymTab->getNumSymbols());
     addInSec(DT_PLTGOT, *ctx.in.mipsGot);
@@ -2027,7 +2027,7 @@ void SymbolTableBaseSection::finalizeContents() {
   // lookup table; see getSymbolIndex.
   size_t i = 0;
   for (const SymbolTableEntry &s : symbols)
-    s.sym->dynsymIndex = ++i;
+    s.sym->dynsymIndex.store(++i, std::memory_order_relaxed);
 }
 
 // The ELF spec requires local symbols to precede globals. We additionally group
@@ -2091,7 +2091,7 @@ void SymbolTableBaseSection::addSymbol(Symbol *b) {
 
 size_t SymbolTableBaseSection::getSymbolIndex(const Symbol &sym) {
   if (this == ctx.in.dynSymTab.get())
-    return sym.dynsymIndex;
+    return sym.dynsymIndex.load(std::memory_order_relaxed);
 
   // Initialize the symbol lookup table lazily. This is used for the static
   // symbol table (.symtab), e.g. with -r or --emit-relocs.
@@ -2422,7 +2422,7 @@ void HashTableSection::writeTo(uint8_t *buf) {
   for (const SymbolTableEntry &s : symTab->getSymbols()) {
     Symbol *sym = s.sym;
     StringRef name = sym->getName();
-    unsigned i = sym->dynsymIndex;
+    unsigned i = sym->dynsymIndex.load(std::memory_order_relaxed);
     uint32_t hash = hashSysV(name) % numSymbols;
     chains[i] = buckets[hash];
     write32(ctx, buckets + hash, i);

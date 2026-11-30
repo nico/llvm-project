@@ -735,15 +735,27 @@ template <class ELFT> void ObjFile<ELFT>::parse(bool ignoreComdats) {
 }
 
 template <class ELFT>
-void ObjFile<ELFT>::collectComdatGroups(
-    SmallVectorImpl<std::pair<uint32_t, llvm::CachedHashStringRef>> &sigs) {
+Symbol *ObjFile<ELFT>::getComdatSymbol(const Elf_Shdr &sec, bool intern) {
+  uint32_t symIdx = sec.sh_info;
+  if (LLVM_UNLIKELY(symIdx >= numSymbols))
+    Fatal(ctx) << this << ": invalid symbol index";
+  if (LLVM_LIKELY(symIdx >= firstGlobal)) {
+    Symbol *sym = symbols[symIdx];
+    if (LLVM_LIKELY(!sym->hasVersionSuffix))
+      return sym;
+  }
+  StringRef sig =
+      CHECK2(this->getELFSyms<ELFT>()[symIdx].getName(stringTable), this);
+  CachedHashStringRef key(sig);
+  return intern ? ctx.symtab->intern(key) : ctx.symtab->lookupInterned(key);
+}
+
+template <class ELFT> void ObjFile<ELFT>::collectComdatGroups() {
   if (justSymbols || ignoreComdats || !hasGroupSecs)
     return;
   object::ELFFile<ELFT> obj = this->getObj();
   ArrayRef<Elf_Shdr> objSections = getELFShdrs<ELFT>();
-  uint64_t orderHi = uint64_t(parseOrder) << 32;
-  for (size_t i = 0, size = objSections.size(); i != size; ++i) {
-    const Elf_Shdr &sec = objSections[i];
+  for (const Elf_Shdr &sec : objSections) {
     if (LLVM_LIKELY(sec.sh_type != SHT_GROUP))
       continue;
     ArrayRef<Elf_Word> entries =
@@ -753,11 +765,8 @@ void ObjFile<ELFT>::collectComdatGroups(
     Elf_Word flag = entries[0];
     if (flag && flag != GRP_COMDAT)
       Fatal(ctx) << this << ": unsupported SHT_GROUP format";
-    if (flag == GRP_COMDAT) {
-      CachedHashStringRef sig(getShtGroupSignature(objSections, sec));
-      ctx.symtab->insertComdatGroup(sig, orderHi | i, this);
-      sigs.emplace_back(i, sig);
-    }
+    if (flag == GRP_COMDAT)
+      getComdatSymbol(sec, /*intern=*/true)->claimComdat(parseOrder);
   }
 }
 
@@ -1392,9 +1401,7 @@ template <class ELFT> void ObjFile<ELFT>::initDynDbgSymbols() {
   }
 }
 
-template <class ELFT>
-void ObjFile<ELFT>::initSectionsAndLocalSyms(
-    ArrayRef<std::pair<uint32_t, llvm::CachedHashStringRef>> comdatSigs) {
+template <class ELFT> void ObjFile<ELFT>::initSectionsAndLocalSyms() {
   if (!justSymbols) {
     object::ELFFile<ELFT> obj = getObj();
     if (sections.empty())
@@ -1402,30 +1409,23 @@ void ObjFile<ELFT>::initSectionsAndLocalSyms(
     if (hasGroupSecs) {
       ArrayRef<Elf_Shdr> objSections = getELFShdrs<ELFT>();
       uint64_t size = objSections.size();
-      uint64_t orderHi = uint64_t(parseOrder) << 32;
       StringRef shstrtab;
-      size_t sigIdx = 0;
       for (size_t i = 0; i != size; ++i) {
         const Elf_Shdr &sec = objSections[i];
         if (LLVM_LIKELY(sec.sh_type != SHT_GROUP))
           continue;
-        bool keepGroup;
+        ArrayRef<Elf_Word> entries = CHECK2(
+            obj.template getSectionContentsAsArray<Elf_Word>(sec), this);
+        bool keepGroup = true;
         if (ignoreComdats) {
-          ArrayRef<Elf_Word> entries = CHECK2(
-              obj.template getSectionContentsAsArray<Elf_Word>(sec), this);
           if (entries.empty())
             Fatal(ctx) << this << ": empty SHT_GROUP";
           Elf_Word flag = entries[0];
           if (flag && flag != GRP_COMDAT)
             Fatal(ctx) << this << ": unsupported SHT_GROUP format";
-          keepGroup = true;
-        } else if (sigIdx < comdatSigs.size() && comdatSigs[sigIdx].first == i) {
+        } else if (entries[0] == GRP_COMDAT) {
           keepGroup =
-              ctx.symtab->lookupComdatOrder(comdatSigs[sigIdx].second) ==
-              (orderHi | i);
-          ++sigIdx;
-        } else {
-          keepGroup = true;
+              getComdatSymbol(sec, /*intern=*/false)->takeComdat(parseOrder);
         }
         if (keepGroup) {
           keptGroups.push_back(i);
@@ -1436,8 +1436,6 @@ void ObjFile<ELFT>::initSectionsAndLocalSyms(
                 *this, sec, check(obj.getSectionName(sec, shstrtab)));
           }
         } else {
-          ArrayRef<Elf_Word> entries =
-              cantFail(obj.template getSectionContentsAsArray<Elf_Word>(sec));
           for (uint32_t secIndex : entries.slice(1)) {
             if (secIndex >= size)
               Fatal(ctx) << this
@@ -2045,23 +2043,54 @@ void BitcodeFile::parse() {
 }
 
 void BitcodeFile::collectComdatGroups() {
-  uint64_t orderHi = uint64_t(parseOrder) << 32;
-  for (auto [i, s] : llvm::enumerate(obj->getComdatTable())) {
+  for (auto &s : obj->getComdatTable())
     if (s.second != Comdat::NoDeduplicate)
-      ctx.symtab->insertComdatGroup(CachedHashStringRef(s.first), orderHi | i,
-                                    this);
-  }
+      ctx.symtab->intern(CachedHashStringRef(s.first))->claimComdat(parseOrder);
 }
 
 void BitcodeFile::resolveComdatGroups() {
-  uint64_t orderHi = uint64_t(parseOrder) << 32;
   keptComdats.reserve(obj->getComdatTable().size());
-  for (auto [i, s] : llvm::enumerate(obj->getComdatTable())) {
+  for (auto &s : obj->getComdatTable())
     keptComdats.push_back(
         s.second == Comdat::NoDeduplicate ||
-        ctx.symtab->lookupComdatOrder(CachedHashStringRef(s.first)) ==
-            (orderHi | i));
+        ctx.symtab->lookupInterned(CachedHashStringRef(s.first))
+            ->takeComdat(parseOrder));
+}
+
+template <class ELFT>
+static void doCollectKeptComdatGroups(
+    Ctx &ctx, DenseMap<CachedHashStringRef, const InputFile *> &out) {
+  for (ELFFileBase *file : ctx.objectFiles) {
+    auto *obj = cast<ObjFile<ELFT>>(file);
+    ArrayRef<uint32_t> kept = obj->getKeptGroups();
+    if (kept.empty() || obj->ignoreComdats)
+      continue;
+    object::ELFFile<ELFT> elfObj = obj->getObj();
+    ArrayRef<typename ELFT::Shdr> objSections =
+        obj->template getELFShdrs<ELFT>();
+    for (uint32_t i : kept) {
+      const typename ELFT::Shdr &sec = objSections[i];
+      ArrayRef<typename ELFT::Word> entries = cantFail(
+          elfObj.template getSectionContentsAsArray<typename ELFT::Word>(sec));
+      if (!entries.empty() && entries[0] == GRP_COMDAT)
+        out.try_emplace(
+            CachedHashStringRef(obj->getShtGroupSignature(objSections, sec)),
+            obj);
+    }
   }
+  for (BitcodeFile *file : ctx.bitcodeFiles) {
+    if (!file->obj)
+      continue;
+    for (auto [i, s] : llvm::enumerate(file->obj->getComdatTable()))
+      if (s.second != Comdat::NoDeduplicate && i < file->keptComdats.size() &&
+          file->keptComdats[i])
+        out.try_emplace(CachedHashStringRef(s.first), file);
+  }
+}
+
+void elf::collectKeptComdatGroups(
+    Ctx &ctx, DenseMap<CachedHashStringRef, const InputFile *> &out) {
+  invokeELFT(doCollectKeptComdatGroups, ctx, out);
 }
 
 void BitcodeFile::parseLazy() {

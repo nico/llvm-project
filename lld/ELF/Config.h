@@ -786,9 +786,9 @@ struct Ctx : CommonLinkerContext {
   bool ltoAllVtablesHaveTypeInfos = false;
   // Number of Vernaux entries (needed shared object names).
   uint32_t vernauxNum = 0;
-  // Monotonic counter assigning parse order to ObjFiles and BitcodeFiles for
-  // deterministic parallel COMDAT group resolution.
-  uint32_t nextParseOrder = 0;
+  // Monotonic 1-based counter assigning parse order to ObjFiles and
+  // BitcodeFiles for deterministic parallel COMDAT group resolution.
+  uint32_t nextParseOrder = 1;
 
   // Each symbol assignment and DEFINED(sym) reference is assigned an increasing
   // order. Each DEFINED(sym) evaluation checks whether the reference happens
