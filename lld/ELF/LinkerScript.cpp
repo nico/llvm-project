@@ -163,15 +163,61 @@ StringRef LinkerScript::getOutputSectionName(const InputSectionBase *s) const {
       }
     }
 
-  for (StringRef v : {".data.rel.ro", ".data",       ".rodata",
-                      ".bss.rel.ro",  ".bss",        ".ldata",
-                      ".lrodata",     ".lbss",       ".gcc_except_table",
-                      ".init_array",  ".fini_array", ".tbss",
-                      ".tdata",       ".ARM.exidx",  ".ARM.extab",
-                      ".ctors",       ".dtors",      ".sbss",
-                      ".sdata",       ".srodata",    ".gnu.build.attributes"})
-    if (isSectionPrefix(v, s->name))
-      return v;
+  if (s->name.size() < 2 || s->name[0] != '.')
+    return s->name;
+  switch (s->name[1]) {
+  case 'd':
+    for (StringRef v : {".data.rel.ro", ".data", ".dtors"})
+      if (isSectionPrefix(v, s->name))
+        return v;
+    break;
+  case 'r':
+    if (isSectionPrefix(".rodata", s->name))
+      return ".rodata";
+    break;
+  case 'b':
+    for (StringRef v : {".bss.rel.ro", ".bss"})
+      if (isSectionPrefix(v, s->name))
+        return v;
+    break;
+  case 'l':
+    for (StringRef v : {".ldata", ".lrodata", ".lbss"})
+      if (isSectionPrefix(v, s->name))
+        return v;
+    break;
+  case 'g':
+    for (StringRef v : {".gcc_except_table", ".gnu.build.attributes"})
+      if (isSectionPrefix(v, s->name))
+        return v;
+    break;
+  case 'i':
+    if (isSectionPrefix(".init_array", s->name))
+      return ".init_array";
+    break;
+  case 'f':
+    if (isSectionPrefix(".fini_array", s->name))
+      return ".fini_array";
+    break;
+  case 't':
+    for (StringRef v : {".tbss", ".tdata"})
+      if (isSectionPrefix(v, s->name))
+        return v;
+    break;
+  case 'A':
+    for (StringRef v : {".ARM.exidx", ".ARM.extab"})
+      if (isSectionPrefix(v, s->name))
+        return v;
+    break;
+  case 'c':
+    if (isSectionPrefix(".ctors", s->name))
+      return ".ctors";
+    break;
+  case 's':
+    for (StringRef v : {".sbss", ".sdata", ".srodata"})
+      if (isSectionPrefix(v, s->name))
+        return v;
+    break;
+  }
 
   return s->name;
 }
@@ -1057,12 +1103,148 @@ static OutputDesc *addInputSec(Ctx &ctx,
 
 // Add sections that didn't match any sections command.
 void LinkerScript::addOrphanSections() {
-  StringMap<TinyPtrVector<OutputSection *>> map;
+  const bool copyRelocs = ctx.arg.copyRelocs;
+  const bool relocatable = ctx.arg.relocatable;
+  const bool recordOrphans =
+      hasSectionsCommand &&
+      ctx.arg.orphanHandling != OrphanHandlingPolicy::Place;
   SmallVector<OutputDesc *, 0> v;
+
+  if (!copyRelocs && !relocatable && ctx.arg.resolveGroups && !ctx.arg.unique &&
+      ctx.arg.threadCount > 1 && ctx.inputSections.size() >= 4096) {
+    // Fast parallel path: group orphan sections per chunk by (outputName,
+    // partition), merge the tiny per-chunk group headers serially in input
+    // order, then scatter sections into pre-sized OutputSection vectors in
+    // parallel.
+    const size_t numSecs = ctx.inputSections.size();
+    const size_t chunkSize =
+        std::max<size_t>(4096, divideCeil(numSecs, ctx.arg.threadCount * 4));
+    const size_t numChunks = divideCeil(numSecs, chunkSize);
+
+    struct Chunk {
+      DenseMap<std::pair<StringRef, unsigned>, uint32_t> groupMap;
+      SmallVector<std::pair<StringRef, uint8_t>, 32> keys;
+      SmallVector<SmallVector<InputSectionBase *, 0>, 32> groups;
+      SmallVector<InputSectionBase *, 0> keptInputSecs;
+      SmallVector<const InputSectionBase *, 0> orphans;
+      SmallVector<std::pair<OutputSection *, size_t>, 32> targets;
+      size_t keptOffset = 0;
+      size_t orphanOffset = 0;
+    };
+    std::vector<Chunk> chunks(numChunks);
+
+    parallelFor(0, numChunks, [&](size_t c) {
+      size_t begin = c * chunkSize;
+      size_t end = std::min(begin + chunkSize, numSecs);
+      Chunk &ch = chunks[c];
+      ch.keptInputSecs.reserve(end - begin);
+      for (size_t i = begin; i != end; ++i) {
+        InputSectionBase *s = ctx.inputSections[i];
+        if (LLVM_LIKELY(isa<InputSection>(s)))
+          ch.keptInputSecs.push_back(s);
+        if (s->isLive() && !s->parent) {
+          if (recordOrphans)
+            ch.orphans.push_back(s);
+          StringRef name = getOutputSectionName(s);
+          auto [it, inserted] =
+              ch.groupMap.try_emplace({name, s->partition}, ch.keys.size());
+          if (inserted) {
+            ch.keys.push_back({name, s->partition});
+            ch.groups.emplace_back();
+          }
+          ch.groups[it->second].push_back(s);
+        }
+      }
+    });
+
+    DenseMap<StringRef, OutputSection *> existingSecs;
+    for (SectionCommand *cmd : sectionCommands)
+      if (auto *osd = dyn_cast<OutputDesc>(cmd))
+        existingSecs.try_emplace(osd->osec.name, &osd->osec);
+
+    DenseMap<std::pair<StringRef, unsigned>, OutputSection *> orphanMap;
+    DenseMap<OutputSection *, size_t> osecSizes;
+    SmallVector<OutputSection *, 32> touchedOsecs;
+    size_t totalKept = 0;
+    size_t totalOrphans = 0;
+
+    for (Chunk &ch : chunks) {
+      ch.keptOffset = totalKept;
+      totalKept += ch.keptInputSecs.size();
+      ch.orphanOffset = totalOrphans;
+      totalOrphans += ch.orphans.size();
+      ch.targets.reserve(ch.keys.size());
+      for (size_t g = 0, ge = ch.keys.size(); g != ge; ++g) {
+        auto [name, part] = ch.keys[g];
+        OutputSection *osec = existingSecs.lookup(name);
+        if (osec) {
+          osec->partition = part;
+        } else {
+          OutputSection *&entry = orphanMap[{name, part}];
+          if (!entry) {
+            OutputDesc *osd = createOutputSection(name, "<internal>");
+            v.push_back(osd);
+            entry = &osd->osec;
+            entry->partition = part;
+          }
+          osec = entry;
+        }
+        auto [it, firstTouch] = osecSizes.try_emplace(osec, 0);
+        if (firstTouch) {
+          if (osec->commands.empty() ||
+              !isa<InputSectionDescription>(osec->commands.back()))
+            osec->commands.push_back(make<InputSectionDescription>(""));
+          it->second =
+              cast<InputSectionDescription>(osec->commands.back())
+                  ->sectionBases.size();
+          touchedOsecs.push_back(osec);
+        }
+        ch.targets.push_back({osec, it->second});
+        it->second += ch.groups[g].size();
+      }
+    }
+
+    for (OutputSection *osec : touchedOsecs) {
+      auto *isd = cast<InputSectionDescription>(osec->commands.back());
+      isd->sectionBases.resize_for_overwrite(osecSizes[osec]);
+    }
+    ctx.inputSections.resize_for_overwrite(totalKept);
+    size_t oldOrphanSize = orphanSections.size();
+    if (recordOrphans)
+      orphanSections.resize_for_overwrite(oldOrphanSize + totalOrphans);
+
+    parallelFor(0, numChunks, [&](size_t c) {
+      const Chunk &ch = chunks[c];
+      for (size_t g = 0, ge = ch.groups.size(); g != ge; ++g) {
+        auto [osec, dstOff] = ch.targets[g];
+        auto *isd = cast<InputSectionDescription>(osec->commands.back());
+        InputSectionBase **dst = isd->sectionBases.data() + dstOff;
+        for (InputSectionBase *s : ch.groups[g]) {
+          s->parent = osec;
+          *dst++ = s;
+        }
+      }
+      if (!ch.keptInputSecs.empty())
+        std::copy(ch.keptInputSecs.begin(), ch.keptInputSecs.end(),
+                  ctx.inputSections.data() + ch.keptOffset);
+      if (recordOrphans && !ch.orphans.empty())
+        std::copy(ch.orphans.begin(), ch.orphans.end(),
+                  orphanSections.data() + oldOrphanSize + ch.orphanOffset);
+    });
+
+    if (hasSectionsCommand)
+      sectionCommands.insert(sectionCommands.end(), v.begin(), v.end());
+    else
+      sectionCommands.insert(sectionCommands.begin(), v.begin(), v.end());
+    return;
+  }
+
+  StringMap<TinyPtrVector<OutputSection *>> map;
 
   auto add = [&](InputSectionBase *s, StringRef name = {}) {
     if (s->isLive() && !s->parent) {
-      orphanSections.push_back(s);
+      if (recordOrphans)
+        orphanSections.push_back(s);
 
       if (name.empty())
         name = getOutputSectionName(s);
@@ -1079,8 +1261,6 @@ void LinkerScript::addOrphanSections() {
     }
   };
 
-  const bool copyRelocs = ctx.arg.copyRelocs;
-  const bool relocatable = ctx.arg.relocatable;
   // Under --emit-relocs/-r, getOutputSectionName derives the name from the
   // relocated section, and saving it is not thread-safe. Otherwise, the names
   // can be precomputed in parallel.
