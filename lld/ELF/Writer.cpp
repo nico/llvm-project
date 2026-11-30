@@ -3012,9 +3012,9 @@ template <class ELFT> void Writer<ELFT>::writeTrapInstr() {
 template <class ELFT> void Writer<ELFT>::writeSections() {
   llvm::TimeTraceScope timeScope("Write sections");
 
-  {
+  if (ctx.arg.copyRelocs) {
     // In -r or --emit-relocs mode, write the relocation sections first as in
-    // ELf_Rel targets we might find out that we need to modify the relocated
+    // Elf_Rel targets we might find out that we need to modify the relocated
     // section while doing it.
     parallel::TaskGroup tg;
     for (OutputSection *sec : ctx.outputSections)
@@ -3024,7 +3024,7 @@ template <class ELFT> void Writer<ELFT>::writeSections() {
   {
     parallel::TaskGroup tg;
     for (OutputSection *sec : ctx.outputSections)
-      if (!isStaticRelSecType(sec->type))
+      if (!ctx.arg.copyRelocs || !isStaticRelSecType(sec->type))
         sec->writeTo<ELFT>(ctx, ctx.bufferStart + sec->offset, tg);
   }
 
