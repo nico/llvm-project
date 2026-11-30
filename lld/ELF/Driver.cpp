@@ -46,6 +46,7 @@
 #include "lld/Common/TargetOptionsCommandFlags.h"
 #include "lld/Common/Version.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -69,6 +70,9 @@
 #include <cstdlib>
 #include <tuple>
 #include <utility>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 using namespace llvm;
 using namespace llvm::ELF;
@@ -2076,6 +2080,127 @@ static bool isFormatBinary(Ctx &ctx, StringRef s) {
 // Expand LoadJob entries recorded by addFile(). Called in batch from
 // createFiles() (parallel), or immediately from addFile() for late additions
 // like dependent libraries or linker script inputs (single job, runs inline).
+// Read small-to-medium input files into per-worker slab buffers instead of
+// mmap'ing each file individually. When loading tens of thousands of object
+// files in parallel, per-file mmap(2) serializes on the kernel's address space
+// lock and creates tens of thousands of VMAs that must be torn down serially on
+// process exit; read(2) into large 2 MiB-aligned slabs avoids both and allows
+// transparent huge pages even without glibc.malloc.hugetlb=1.
+namespace {
+#ifdef __linux__
+class MmapSlabBuffer final : public MemoryBuffer {
+  void *base;
+  size_t len;
+
+public:
+  MmapSlabBuffer(void *base, size_t len) : base(base), len(len) {
+    init(static_cast<const char *>(base),
+         static_cast<const char *>(base) + len,
+         /*RequiresNullTerminator=*/false);
+  }
+  ~MmapSlabBuffer() override { munmap(base, len); }
+  BufferKind getBufferKind() const override { return MemoryBuffer_Malloc; }
+  void dontNeedIfMmap() override { madvise(base, len, MADV_DONTNEED); }
+};
+#endif
+
+struct InputSlabAllocator {
+  char *cur = nullptr;
+  char *end = nullptr;
+  SmallVector<std::unique_ptr<MemoryBuffer>, 4> ownedSlabs;
+
+  char *allocate(size_t n) {
+#ifdef __linux__
+    constexpr size_t hugePage = 2 * 1024 * 1024;
+    constexpr size_t slabSize = 32 * 1024 * 1024;
+    size_t aligned = alignTo(n, 16);
+    if (static_cast<size_t>(end - cur) < aligned) {
+      size_t usable = std::max(slabSize, alignTo(aligned, hugePage));
+      size_t mapLen = usable + hugePage;
+      void *p = mmap(nullptr, mapLen, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (p == MAP_FAILED)
+        return nullptr;
+      uintptr_t start = alignTo(reinterpret_cast<uintptr_t>(p), hugePage);
+#ifdef MADV_HUGEPAGE
+      madvise(reinterpret_cast<void *>(start), usable, MADV_HUGEPAGE);
+#endif
+      ownedSlabs.push_back(std::make_unique<MmapSlabBuffer>(p, mapLen));
+      cur = reinterpret_cast<char *>(start);
+      end = cur + usable;
+    }
+    char *ret = cur;
+    cur += aligned;
+    return ret;
+#else
+    return nullptr;
+#endif
+  }
+};
+} // namespace
+
+static std::error_code openInputFile(StringRef path, InputSlabAllocator *slab,
+                                     bool saveName,
+                                     std::unique_ptr<MemoryBuffer> &ownedBuf,
+                                     MemoryBufferRef &outRef) {
+  constexpr uint64_t readThreshold = 256 * 1024;
+  Expected<sys::fs::file_t> fdOrErr = sys::fs::openNativeFileForRead(path);
+  if (!fdOrErr)
+    return errorToErrorCode(fdOrErr.takeError());
+  sys::fs::file_t fd = *fdOrErr;
+  llvm::scope_exit closeFile([&] { sys::fs::closeFile(fd); });
+
+  sys::fs::file_status st;
+  if (std::error_code ec = sys::fs::status(fd, st))
+    return ec;
+
+#ifndef __MVS__
+  if (slab && st.type() == sys::fs::file_type::regular_file &&
+      st.getSize() <= readThreshold) {
+    uint64_t size = st.getSize();
+    size_t totalBytes = size + 1 + (saveName ? path.size() + 1 : 0);
+    if (char *mem = slab->allocate(totalBytes)) {
+      MutableArrayRef<char> toRead(mem, static_cast<size_t>(size));
+      uint64_t offset = 0;
+      while (!toRead.empty()) {
+        Expected<size_t> n = sys::fs::readNativeFileSlice(fd, toRead, offset);
+        if (!n)
+          return errorToErrorCode(n.takeError());
+        if (*n == 0) {
+          std::memset(toRead.data(), 0, toRead.size());
+          break;
+        }
+        toRead = toRead.drop_front(*n);
+        offset += *n;
+      }
+      mem[size] = '\0';
+      StringRef id;
+      if (saveName) {
+        char *nameDst = mem + size + 1;
+        if (!path.empty())
+          std::memcpy(nameDst, path.data(), path.size());
+        nameDst[path.size()] = '\0';
+        id = StringRef(nameDst, path.size());
+      }
+      ownedBuf.reset();
+      outRef = MemoryBufferRef(StringRef(mem, size), id);
+      return {};
+    }
+  }
+#endif
+
+  uint64_t fileSize = st.type() == sys::fs::file_type::regular_file
+                          ? st.getSize()
+                          : uint64_t(-1);
+  auto mbOrErr = MemoryBuffer::getOpenFile(fd, path, fileSize,
+                                           /*RequiresNullTerminator=*/false);
+  if (auto ec = mbOrErr.getError())
+    return ec;
+  ownedBuf = std::move(*mbOrErr);
+  outRef = ownedBuf->getMemBufferRef();
+  return {};
+}
+
 void LinkerDriver::loadFiles() {
   if (loadJobs.empty())
     return;
@@ -2116,17 +2241,44 @@ void LinkerDriver::loadFiles() {
   };
   SmallVector<SmallVector<ThinMemberDesc, 0>, 0> thinMembers(jobs.size());
 
-  auto processJob = [&](size_t i) {
+  const size_t numWorkers =
+      ctx.arg.threadCount > 1 ? parallel::getThreadCount() : 1;
+  std::vector<InputSlabAllocator> slabs(numWorkers);
+
+  auto runWithSlabs = [&](size_t count, bool useSlabs, auto fn) {
+    if (count == 0)
+      return;
+    if (count == 1 || numWorkers == 1) {
+      InputSlabAllocator *slab = useSlabs ? &slabs[0] : nullptr;
+      for (size_t i = 0; i != count; ++i)
+        fn(i, slab);
+      return;
+    }
+    std::atomic<size_t> next{0};
+    const size_t workers = std::min(count, numWorkers);
+    const size_t batch =
+        std::max<size_t>(1, std::min<size_t>(16, count / (workers * 4)));
+    parallelFor(0, workers, [&](size_t w) {
+      InputSlabAllocator *slab = useSlabs ? &slabs[w] : nullptr;
+      while (true) {
+        size_t begin = next.fetch_add(batch, std::memory_order_relaxed);
+        if (begin >= count)
+          break;
+        size_t end = std::min(begin + batch, count);
+        for (size_t i = begin; i != end; ++i)
+          fn(i, slab);
+      }
+    });
+  };
+
+  auto processJob = [&](size_t i, InputSlabAllocator *slab) {
     LoadJob &job = jobs[i];
-    auto mbOrErr =
-        MemoryBuffer::getFile(job.resolvedPath, /*IsText=*/false,
-                              /*RequiresNullTerminator=*/false);
-    if (auto ec = mbOrErr.getError()) {
+    if (std::error_code ec = openInputFile(job.resolvedPath, slab,
+                                           /*saveName=*/true, job.mb,
+                                           job.mbref)) {
       job.openError = ec;
       return;
     }
-    job.mb = std::move(*mbOrErr);
-    job.mbref = job.mb->getMemBufferRef();
 
     if (job.formatBinary) {
       job.kind = LoadJob::Binary;
@@ -2238,10 +2390,10 @@ void LinkerDriver::loadFiles() {
   };
 
   if (jobs.size() == 1) {
-    processJob(0);
+    processJob(0, nullptr);
   } else {
     llvm::TimeTraceScope timeScope("Parallel load");
-    parallelFor(0, jobs.size(), processJob);
+    runWithSlabs(jobs.size(), jobs.size() >= 16, processJob);
   }
 
   size_t totalThinMembers = 0;
@@ -2267,21 +2419,20 @@ void LinkerDriver::loadFiles() {
         flatThin.push_back({i, m});
     }
 
-    auto processThin = [&](size_t idx) {
+    auto processThin = [&](size_t idx, InputSlabAllocator *slab) {
       auto [jobIdx, memberIdx] = flatThin[idx];
       LoadJob &job = jobs[jobIdx];
       const ThinMemberDesc &desc = thinMembers[jobIdx][memberIdx];
-      auto mbOrErr =
-          MemoryBuffer::getFile(desc.fullPath, /*IsText=*/false,
-                                /*RequiresNullTerminator=*/false);
-      if (auto ec = mbOrErr.getError()) {
+      MemoryBufferRef rawRef;
+      if (std::error_code ec =
+              openInputFile(desc.fullPath, slab, /*saveName=*/false,
+                            job.thinBufs[memberIdx], rawRef)) {
         Fatal(ctx) << job.mbref.getBufferIdentifier()
                    << ": could not get the buffer for a child of the archive: '"
                    << desc.name << "': " << ec.message();
         return;
       }
-      job.thinBufs[memberIdx] = std::move(*mbOrErr);
-      MemoryBufferRef mbref(job.thinBufs[memberIdx]->getBuffer(), desc.name);
+      MemoryBufferRef mbref(rawRef.getBuffer(), desc.name);
       if (addToTar)
         job.tarEntries[memberIdx] = {relativeToRoot(desc.fullPath),
                                      mbref.getBuffer()};
@@ -2297,21 +2448,28 @@ void LinkerDriver::loadFiles() {
     };
 
     if (flatThin.size() == 1) {
-      processThin(0);
+      processThin(0, nullptr);
     } else {
       llvm::TimeTraceScope timeScope("Parallel load thin archive members");
-      parallelFor(0, flatThin.size(), processThin);
+      runWithSlabs(flatThin.size(), flatThin.size() >= 16, processThin);
     }
   }
 
   size_t numFiles = 0;
   size_t numBufs = 0;
+  for (auto &slab : slabs)
+    numBufs += slab.ownedSlabs.size();
   for (auto &job : jobs) {
     numFiles += job.out.size();
-    numBufs += (job.mb != nullptr) + job.thinBufs.size();
+    numBufs += (job.mb != nullptr);
+    for (const auto &tb : job.thinBufs)
+      numBufs += (tb != nullptr);
   }
   files.reserve(files.size() + numFiles);
   ctx.memoryBuffers.reserve(ctx.memoryBuffers.size() + numBufs);
+  for (auto &slab : slabs)
+    for (auto &sb : slab.ownedSlabs)
+      ctx.memoryBuffers.push_back(std::move(sb));
 
   std::optional<uint32_t> activeGroupTag;
   for (auto &job : jobs) {
@@ -2324,7 +2482,8 @@ void LinkerDriver::loadFiles() {
                      << job.openError.message();
       continue;
     }
-    ctx.memoryBuffers.push_back(std::move(job.mb));
+    if (job.mb)
+      ctx.memoryBuffers.push_back(std::move(job.mb));
     if (LLVM_UNLIKELY(ctx.tar != nullptr))
       ctx.tar->append(relativeToRoot(job.resolvedPath), job.mbref.getBuffer());
 
@@ -2373,8 +2532,9 @@ void LinkerDriver::loadFiles() {
 
     if (job.kind == LoadJob::Archive)
       archiveFiles.emplace_back(job.path, validCount);
-    ctx.memoryBuffers.append(std::make_move_iterator(job.thinBufs.begin()),
-                             std::make_move_iterator(job.thinBufs.end()));
+    for (auto &tb : job.thinBufs)
+      if (tb)
+        ctx.memoryBuffers.push_back(std::move(tb));
   }
   if (LLVM_UNLIKELY(ctx.tar != nullptr))
     for (auto &job : jobs)
