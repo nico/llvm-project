@@ -78,9 +78,26 @@ public:
   llvm::DenseMap<llvm::CachedHashStringRef, SharedFile *> soNames;
 
   // Comdat groups define "link once" sections. If two comdat groups have the
-  // same name, only one of them is linked, and the other is ignored. This map
-  // is used to uniquify them.
-  llvm::DenseMap<llvm::CachedHashStringRef, const InputFile *> comdatGroups;
+  // same name, only the earliest one in parse order is linked, and others are
+  // ignored. Sharded by high hash bits for parallel resolution.
+  void insertComdatGroup(llvm::CachedHashStringRef sig, uint64_t order,
+                         const InputFile *file) {
+    ComdatShard &shard = comdatShards[sig.hash() >> 24];
+    std::lock_guard<std::mutex> lock(shard.mu);
+    auto [it, inserted] = shard.map.try_emplace(sig, ComdatEntry{order, file});
+    if (!inserted && order < it->second.order)
+      it->second = {order, file};
+  }
+  uint64_t lookupComdatOrder(llvm::CachedHashStringRef sig) const {
+    const ComdatShard &shard = comdatShards[sig.hash() >> 24];
+    auto it = shard.map.find(sig);
+    return it != shard.map.end() ? it->second.order : UINT64_MAX;
+  }
+  const InputFile *lookupComdatGroup(llvm::CachedHashStringRef sig) const {
+    const ComdatShard &shard = comdatShards[sig.hash() >> 24];
+    auto it = shard.map.find(sig);
+    return it != shard.map.end() ? it->second.file : nullptr;
+  }
 
   // The Map of __acle_se_<sym>, <sym> pairs found in the input objects.
   // Key is the <sym> name.
@@ -116,6 +133,16 @@ private:
   Shard &getShard(llvm::CachedHashStringRef key) {
     return shards[key.hash() >> 24];
   }
+
+  struct ComdatEntry {
+    uint64_t order;
+    const InputFile *file;
+  };
+  struct alignas(64) ComdatShard {
+    llvm::DenseMap<llvm::CachedHashStringRef, ComdatEntry> map;
+    std::mutex mu;
+  };
+  std::array<ComdatShard, 256> comdatShards;
 
   // Global symbols in insertion order, which must be deterministic even when
   // cross linking.

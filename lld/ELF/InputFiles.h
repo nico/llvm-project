@@ -147,6 +147,10 @@ public:
   // True if this is an argument for --just-symbols. Usually false.
   bool justSymbols = false;
 
+  // Monotonic parse order assigned when this file is parsed, used for
+  // deterministic parallel COMDAT group resolution.
+  uint32_t parseOrder = 0;
+
   // On PPC64 we need to keep track of which files contain small code model
   // relocations that access the .toc section. To minimize the chance of a
   // relocation overflow, files that do contain said relocations should have
@@ -237,6 +241,8 @@ public:
   StringRef sourceFile;
   uint32_t andFeatures = 0;
   bool hasCommonSyms = false;
+  bool hasGroupSecs = false;
+  bool hasSpecialParseSecs = false;
   std::optional<AArch64PauthAbiCoreInfo> aarch64PauthAbiCoreInfo;
 };
 
@@ -293,9 +299,15 @@ public:
 
   void initDwarf();
 
-  void initSectionsAndLocalSyms();
+  void collectComdatGroups(
+      llvm::SmallVectorImpl<std::pair<uint32_t, llvm::CachedHashStringRef>>
+          &sigs);
+  void initSectionsAndLocalSyms(
+      ArrayRef<std::pair<uint32_t, llvm::CachedHashStringRef>> comdatSigs = {});
   void postParse();
   void importCmseSymbols();
+
+  bool ignoreComdats = false;
 
 private:
   void initializeSections(const llvm::object::ELFFile<ELFT> &obj);
@@ -336,6 +348,8 @@ public:
   static bool classof(const InputFile *f) { return f->kind() == BitcodeKind; }
   void parse();
   void parseLazy();
+  void collectComdatGroups();
+  void resolveComdatGroups();
   void postParse();
   std::unique_ptr<llvm::lto::InputFile> obj;
   std::vector<bool> keptComdats;

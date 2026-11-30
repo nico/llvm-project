@@ -3540,19 +3540,30 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
   // Archive members defining __wrap symbols may be extracted.
   std::vector<WrappedSymbol> wrapped = addWrappedSymbols(ctx, args);
 
-  // No more lazy bitcode can be extracted at this point. Do post parse work
-  // like checking duplicate symbols.
+  // No more lazy bitcode can be extracted at this point. Resolve COMDAT groups
+  // and do post parse work like checking duplicate symbols in parallel.
   {
     llvm::TimeTraceScope timeScope("Initialize sections");
-    parallelForEachFineGrained(ctx.objectFiles, [](ELFFileBase *file) {
-      cast<ObjFile<ELFT>>(file)->initSectionsAndLocalSyms();
+    SmallVector<SmallVector<std::pair<uint32_t, CachedHashStringRef>, 0>, 0>
+        comdatSigs(ctx.objectFiles.size());
+    parallelForFineGrained(ctx.objectFiles.size(), [&](size_t i) {
+      cast<ObjFile<ELFT>>(ctx.objectFiles[i])
+          ->collectComdatGroups(comdatSigs[i]);
+    });
+    parallelForEach(ctx.bitcodeFiles,
+                    [](BitcodeFile *file) { file->collectComdatGroups(); });
+    parallelForFineGrained(ctx.objectFiles.size(), [&](size_t i) {
+      cast<ObjFile<ELFT>>(ctx.objectFiles[i])
+          ->initSectionsAndLocalSyms(comdatSigs[i]);
     });
     parallelForEachFineGrained(ctx.objectFiles, [](ELFFileBase *file) {
       cast<ObjFile<ELFT>>(file)->postParse();
     });
   }
-  parallelForEach(ctx.bitcodeFiles,
-                  [](BitcodeFile *file) { file->postParse(); });
+  parallelForEach(ctx.bitcodeFiles, [](BitcodeFile *file) {
+    file->resolveComdatGroups();
+    file->postParse();
+  });
   for (auto &it : ctx.nonPrevailingSyms) {
     Symbol &sym = *it.first;
     Undefined(sym.file, sym.getName(), sym.binding, sym.stOther, sym.type,

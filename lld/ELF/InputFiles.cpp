@@ -511,14 +511,6 @@ ELFFileBase::ELFFileBase(Ctx &ctx, Kind k, ELFKind ekind, MemoryBufferRef mb)
 
 ELFFileBase::~ELFFileBase() {}
 
-template <typename Elf_Shdr>
-static const Elf_Shdr *findSection(ArrayRef<Elf_Shdr> sections, uint32_t type) {
-  for (const Elf_Shdr &sec : sections)
-    if (sec.sh_type == type)
-      return &sec;
-  return nullptr;
-}
-
 void ELFFileBase::init() {
   switch (ekind) {
   case ELF32LEKind:
@@ -552,9 +544,21 @@ template <class ELFT> void ELFFileBase::init(InputFile::Kind k) {
   elfShdrs = sections.data();
   numELFShdrs = sections.size();
 
-  // Find a symbol table.
-  const Elf_Shdr *symtabSec =
-      findSection(sections, k == SharedKind ? SHT_DYNSYM : SHT_SYMTAB);
+  // Find a symbol table and record whether the file has SHT_GROUP or rare
+  // parse-time special sections so ObjFile::parse() can skip scanning section
+  // headers when none are present.
+  const uint32_t symtabType = (k == SharedKind ? SHT_DYNSYM : SHT_SYMTAB);
+  const Elf_Shdr *symtabSec = nullptr;
+  for (const Elf_Shdr &sec : sections) {
+    uint32_t t = sec.sh_type;
+    if (t == symtabType && !symtabSec)
+      symtabSec = &sec;
+    else if (t == SHT_GROUP)
+      hasGroupSecs = true;
+    else if (t == SHT_LLVM_DEPENDENT_LIBRARIES || t == SHT_LLVM_DYNDBG_ELF ||
+             t == SHT_ARM_ATTRIBUTES || t == SHT_AARCH64_MEMTAG_GLOBALS_STATIC)
+      hasSpecialParseSecs = true;
+  }
 
   if (!symtabSec)
     return;
@@ -632,6 +636,10 @@ handleAArch64BAAndGnuProperties(ObjFile<ELFT> *file, Ctx &ctx,
 }
 
 template <class ELFT> void ObjFile<ELFT>::parse(bool ignoreComdats) {
+  this->ignoreComdats = ignoreComdats;
+  if (!ignoreComdats)
+    parseOrder = ctx.nextParseOrder++;
+
   object::ELFFile<ELFT> obj = this->getObj();
   // Read a section table. justSymbols is usually false.
   if (this->justSymbols) {
@@ -640,121 +648,117 @@ template <class ELFT> void ObjFile<ELFT>::parse(bool ignoreComdats) {
     return;
   }
 
-  // Handle dependent libraries and selection of section groups as these are not
-  // done in parallel.
-  ArrayRef<Elf_Shdr> objSections = getELFShdrs<ELFT>();
-  StringRef shstrtab = CHECK2(obj.getSectionStringTable(objSections), this);
-  uint64_t size = objSections.size();
-  sections.resize(size);
-  for (size_t i = 0; i != size; ++i) {
-    const Elf_Shdr &sec = objSections[i];
+  // Handle dependent libraries and rare parse-time sections that cannot be
+  // deferred to parallel section initialization. SHT_GROUP COMDAT resolution
+  // is deferred and run in parallel using parseOrder.
+  if (LLVM_UNLIKELY(hasSpecialParseSecs)) {
+    ArrayRef<Elf_Shdr> objSections = getELFShdrs<ELFT>();
+    StringRef shstrtab = CHECK2(obj.getSectionStringTable(objSections), this);
+    uint64_t size = objSections.size();
+    sections.resize(size);
+    for (size_t i = 0; i != size; ++i) {
+      const Elf_Shdr &sec = objSections[i];
 
-    if (LLVM_LIKELY(sec.sh_type == SHT_PROGBITS))
-      continue;
-    if (LLVM_LIKELY(sec.sh_type == SHT_GROUP)) {
-      StringRef signature = getShtGroupSignature(objSections, sec);
-      ArrayRef<Elf_Word> entries =
-          CHECK2(obj.template getSectionContentsAsArray<Elf_Word>(sec), this);
-      if (entries.empty())
-        Fatal(ctx) << this << ": empty SHT_GROUP";
-
-      Elf_Word flag = entries[0];
-      if (flag && flag != GRP_COMDAT)
-        Fatal(ctx) << this << ": unsupported SHT_GROUP format";
-
-      bool keepGroup = !flag || ignoreComdats ||
-                       ctx.symtab->comdatGroups
-                           .try_emplace(CachedHashStringRef(signature), this)
-                           .second;
-      if (keepGroup) {
-        keptGroups.push_back(i);
-        if (!ctx.arg.resolveGroups)
-          sections[i] = makeThreadLocal<InputSection>(
-              *this, sec, check(obj.getSectionName(sec, shstrtab)));
-      } else {
-        // Otherwise, discard group members.
-        for (uint32_t secIndex : entries.slice(1)) {
-          if (secIndex >= size)
-            Fatal(ctx) << this
-                       << ": invalid section index in group: " << secIndex;
-          sections[secIndex] = &InputSection::discarded;
-        }
-      }
-      continue;
-    }
-
-    if (sec.sh_type == SHT_LLVM_DEPENDENT_LIBRARIES && !ctx.arg.relocatable) {
-      StringRef name = check(obj.getSectionName(sec, shstrtab));
-      ArrayRef<char> data = CHECK2(
-          this->getObj().template getSectionContentsAsArray<char>(sec), this);
-      if (!data.empty() && data.back() != '\0') {
-        Err(ctx)
-            << this
-            << ": corrupted dependent libraries section (unterminated string): "
-            << name;
-      } else {
-        for (const char *d = data.begin(), *e = data.end(); d < e;) {
-          StringRef s(d);
-          addDependentLibrary(ctx, s, this);
-          d += s.size() + 1;
-        }
-      }
-      sections[i] = &InputSection::discarded;
-      continue;
-    }
-
-    if (sec.sh_type == SHT_LLVM_DYNDBG_ELF) {
-      if (check(obj.getSectionName(sec, shstrtab)) == dynDbgSecName) {
-        sections[i] = &InputSection::discarded;
-        dynDbgSec = std::make_unique<InputSection>(*this, sec, dynDbgSecName);
-        ctx.hasDynDbg = true;
-      }
-      continue;
-    }
-
-    switch (ctx.arg.emachine) {
-    case EM_ARM:
-      if (sec.sh_type == SHT_ARM_ATTRIBUTES) {
-        ARMAttributeParser attributes;
-        ArrayRef<uint8_t> contents =
-            check(this->getObj().getSectionContents(sec));
+      if (sec.sh_type == SHT_LLVM_DEPENDENT_LIBRARIES && !ctx.arg.relocatable) {
         StringRef name = check(obj.getSectionName(sec, shstrtab));
-        sections[i] = &InputSection::discarded;
-        if (Error e = attributes.parse(contents, ekind == ELF32LEKind
-                                                     ? llvm::endianness::little
-                                                     : llvm::endianness::big)) {
-          InputSection isec(*this, sec, name);
-          Warn(ctx) << &isec << ": " << std::move(e);
+        ArrayRef<char> data = CHECK2(
+            this->getObj().template getSectionContentsAsArray<char>(sec), this);
+        if (!data.empty() && data.back() != '\0') {
+          Err(ctx) << this
+                   << ": corrupted dependent libraries section (unterminated "
+                      "string): "
+                   << name;
         } else {
-          updateSupportedARMFeatures(ctx, attributes);
-          updateARMVFPArgs(ctx, attributes, this);
-
-          // FIXME: Retain the first attribute section we see. The eglibc ARM
-          // dynamic loaders require the presence of an attribute section for
-          // dlopen to work. In a full implementation we would merge all
-          // attribute sections.
-          if (ctx.in.attributes == nullptr) {
-            ctx.in.attributes =
-                std::make_unique<InputSection>(*this, sec, name);
-            sections[i] = ctx.in.attributes.get();
+          for (const char *d = data.begin(), *e = data.end(); d < e;) {
+            StringRef s(d);
+            addDependentLibrary(ctx, s, this);
+            d += s.size() + 1;
           }
         }
-      }
-      break;
-    case EM_AARCH64:
-      // Producing a static binary with MTE globals is not currently supported,
-      // remove all SHT_AARCH64_MEMTAG_GLOBALS_STATIC sections as they're unused
-      // medatada, and we don't want them to end up in the output file for
-      // static executables.
-      if (sec.sh_type == SHT_AARCH64_MEMTAG_GLOBALS_STATIC &&
-          !canHaveMemtagGlobals(ctx))
         sections[i] = &InputSection::discarded;
-      break;
+        continue;
+      }
+
+      if (sec.sh_type == SHT_LLVM_DYNDBG_ELF) {
+        if (check(obj.getSectionName(sec, shstrtab)) == dynDbgSecName) {
+          sections[i] = &InputSection::discarded;
+          dynDbgSec = std::make_unique<InputSection>(*this, sec, dynDbgSecName);
+          ctx.hasDynDbg = true;
+        }
+        continue;
+      }
+
+      switch (ctx.arg.emachine) {
+      case EM_ARM:
+        if (sec.sh_type == SHT_ARM_ATTRIBUTES) {
+          ARMAttributeParser attributes;
+          ArrayRef<uint8_t> contents =
+              check(this->getObj().getSectionContents(sec));
+          StringRef name = check(obj.getSectionName(sec, shstrtab));
+          sections[i] = &InputSection::discarded;
+          if (Error e = attributes.parse(
+                  contents, ekind == ELF32LEKind ? llvm::endianness::little
+                                                 : llvm::endianness::big)) {
+            InputSection isec(*this, sec, name);
+            Warn(ctx) << &isec << ": " << std::move(e);
+          } else {
+            updateSupportedARMFeatures(ctx, attributes);
+            updateARMVFPArgs(ctx, attributes, this);
+
+            // FIXME: Retain the first attribute section we see. The eglibc ARM
+            // dynamic loaders require the presence of an attribute section for
+            // dlopen to work. In a full implementation we would merge all
+            // attribute sections.
+            if (ctx.in.attributes == nullptr) {
+              ctx.in.attributes =
+                  std::make_unique<InputSection>(*this, sec, name);
+              sections[i] = ctx.in.attributes.get();
+            }
+          }
+        }
+        break;
+      case EM_AARCH64:
+        // Producing a static binary with MTE globals is not currently
+        // supported, remove all SHT_AARCH64_MEMTAG_GLOBALS_STATIC sections as
+        // they're unused metadata, and we don't want them to end up in the
+        // output file for static executables.
+        if (sec.sh_type == SHT_AARCH64_MEMTAG_GLOBALS_STATIC &&
+            !canHaveMemtagGlobals(ctx))
+          sections[i] = &InputSection::discarded;
+        break;
+      }
     }
   }
 
   // Read a symbol table.
   initializeSymbols(obj);
+}
+
+template <class ELFT>
+void ObjFile<ELFT>::collectComdatGroups(
+    SmallVectorImpl<std::pair<uint32_t, llvm::CachedHashStringRef>> &sigs) {
+  if (justSymbols || ignoreComdats || !hasGroupSecs)
+    return;
+  object::ELFFile<ELFT> obj = this->getObj();
+  ArrayRef<Elf_Shdr> objSections = getELFShdrs<ELFT>();
+  uint64_t orderHi = uint64_t(parseOrder) << 32;
+  for (size_t i = 0, size = objSections.size(); i != size; ++i) {
+    const Elf_Shdr &sec = objSections[i];
+    if (LLVM_LIKELY(sec.sh_type != SHT_GROUP))
+      continue;
+    ArrayRef<Elf_Word> entries =
+        CHECK2(obj.template getSectionContentsAsArray<Elf_Word>(sec), this);
+    if (entries.empty())
+      Fatal(ctx) << this << ": empty SHT_GROUP";
+    Elf_Word flag = entries[0];
+    if (flag && flag != GRP_COMDAT)
+      Fatal(ctx) << this << ": unsupported SHT_GROUP format";
+    if (flag == GRP_COMDAT) {
+      CachedHashStringRef sig(getShtGroupSignature(objSections, sec));
+      ctx.symtab->insertComdatGroup(sig, orderHi | i, this);
+      sigs.emplace_back(i, sig);
+    }
+  }
 }
 
 // Sections with SHT_GROUP and comdat bits define comdat section groups.
@@ -1388,9 +1392,63 @@ template <class ELFT> void ObjFile<ELFT>::initDynDbgSymbols() {
   }
 }
 
-template <class ELFT> void ObjFile<ELFT>::initSectionsAndLocalSyms() {
-  if (!justSymbols)
-    initializeSections(getObj());
+template <class ELFT>
+void ObjFile<ELFT>::initSectionsAndLocalSyms(
+    ArrayRef<std::pair<uint32_t, llvm::CachedHashStringRef>> comdatSigs) {
+  if (!justSymbols) {
+    object::ELFFile<ELFT> obj = getObj();
+    if (sections.empty())
+      sections.resize(numELFShdrs);
+    if (hasGroupSecs) {
+      ArrayRef<Elf_Shdr> objSections = getELFShdrs<ELFT>();
+      uint64_t size = objSections.size();
+      uint64_t orderHi = uint64_t(parseOrder) << 32;
+      StringRef shstrtab;
+      size_t sigIdx = 0;
+      for (size_t i = 0; i != size; ++i) {
+        const Elf_Shdr &sec = objSections[i];
+        if (LLVM_LIKELY(sec.sh_type != SHT_GROUP))
+          continue;
+        bool keepGroup;
+        if (ignoreComdats) {
+          ArrayRef<Elf_Word> entries = CHECK2(
+              obj.template getSectionContentsAsArray<Elf_Word>(sec), this);
+          if (entries.empty())
+            Fatal(ctx) << this << ": empty SHT_GROUP";
+          Elf_Word flag = entries[0];
+          if (flag && flag != GRP_COMDAT)
+            Fatal(ctx) << this << ": unsupported SHT_GROUP format";
+          keepGroup = true;
+        } else if (sigIdx < comdatSigs.size() && comdatSigs[sigIdx].first == i) {
+          keepGroup =
+              ctx.symtab->lookupComdatOrder(comdatSigs[sigIdx].second) ==
+              (orderHi | i);
+          ++sigIdx;
+        } else {
+          keepGroup = true;
+        }
+        if (keepGroup) {
+          keptGroups.push_back(i);
+          if (!ctx.arg.resolveGroups) {
+            if (shstrtab.empty())
+              shstrtab = CHECK2(obj.getSectionStringTable(objSections), this);
+            sections[i] = makeThreadLocal<InputSection>(
+                *this, sec, check(obj.getSectionName(sec, shstrtab)));
+          }
+        } else {
+          ArrayRef<Elf_Word> entries =
+              cantFail(obj.template getSectionContentsAsArray<Elf_Word>(sec));
+          for (uint32_t secIndex : entries.slice(1)) {
+            if (secIndex >= size)
+              Fatal(ctx) << this
+                         << ": invalid section index in group: " << secIndex;
+            sections[secIndex] = &InputSection::discarded;
+          }
+        }
+      }
+    }
+    initializeSections(obj);
+  }
 
   if (!firstGlobal)
     return;
@@ -1967,12 +2025,7 @@ static void createBitcodeSymbol(Ctx &ctx, Symbol *&sym,
 }
 
 void BitcodeFile::parse() {
-  for (std::pair<StringRef, Comdat::SelectionKind> s : obj->getComdatTable()) {
-    keptComdats.push_back(
-        s.second == Comdat::NoDeduplicate ||
-        ctx.symtab->comdatGroups.try_emplace(CachedHashStringRef(s.first), this)
-            .second);
-  }
+  parseOrder = ctx.nextParseOrder++;
 
   if (numSymbols == 0) {
     numSymbols = obj->symbols().size();
@@ -1989,6 +2042,26 @@ void BitcodeFile::parse() {
 
   for (auto l : obj->getDependentLibraries())
     addDependentLibrary(ctx, l, this);
+}
+
+void BitcodeFile::collectComdatGroups() {
+  uint64_t orderHi = uint64_t(parseOrder) << 32;
+  for (auto [i, s] : llvm::enumerate(obj->getComdatTable())) {
+    if (s.second != Comdat::NoDeduplicate)
+      ctx.symtab->insertComdatGroup(CachedHashStringRef(s.first), orderHi | i,
+                                    this);
+  }
+}
+
+void BitcodeFile::resolveComdatGroups() {
+  uint64_t orderHi = uint64_t(parseOrder) << 32;
+  keptComdats.reserve(obj->getComdatTable().size());
+  for (auto [i, s] : llvm::enumerate(obj->getComdatTable())) {
+    keptComdats.push_back(
+        s.second == Comdat::NoDeduplicate ||
+        ctx.symtab->lookupComdatOrder(CachedHashStringRef(s.first)) ==
+            (orderHi | i));
+  }
 }
 
 void BitcodeFile::parseLazy() {
