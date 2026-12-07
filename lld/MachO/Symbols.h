@@ -121,9 +121,8 @@ public:
 
   bool isWeakDef() const override { return weakDef; }
 
-  // Adds this symbol to its section's symbol list, keeping that list in
-  // address order.
   void registerWithIsec();
+  static bool deferIsecRegistration;
   bool isExternalWeakDef() const {
     return isWeakDef() && isExternal() && !privateExtern;
   }

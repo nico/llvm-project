@@ -16,6 +16,9 @@
 #include "lld/Common/ErrorHandler.h"
 #include "lld/Common/Memory.h"
 #include "llvm/Demangle/Demangle.h"
+#include "llvm/Support/Parallel.h"
+#include "llvm/Support/TimeProfiler.h"
+#include <numeric>
 
 using namespace llvm;
 using namespace lld;
@@ -25,6 +28,16 @@ Symbol *SymbolTable::find(CachedHashStringRef cachedName) {
   const Shard &shard = shardFor(cachedName);
   auto it = shard.map.find(cachedName);
   return it == shard.map.end() ? nullptr : it->second;
+}
+
+void SymbolTable::setCurrentEvent(size_t shard, EventKey key) {
+  shards[shard].currentEvent = key;
+}
+
+SymbolTable::EventKey SymbolTable::nextKey(Shard &shard) {
+  if (shard.currentEvent)
+    return shard.currentEvent;
+  return makeEventKey(batch, 0, driverCounter++);
 }
 
 std::pair<Symbol *, bool> SymbolTable::insert(CachedHashStringRef name,
@@ -38,8 +51,14 @@ std::pair<Symbol *, bool> SymbolTable::insert(CachedHashStringRef name,
     sym = p.first->second;
   } else {
     // Name is a new symbol.
-    sym = reinterpret_cast<Symbol *>(makeThreadLocal<SymbolUnion>());
-    symVector.push_back(sym);
+    if (shard.currentEvent) {
+      sym = reinterpret_cast<Symbol *>(makeThreadLocal<SymbolUnion>());
+      shard.pending.push_back({shard.currentEvent, sym});
+    } else {
+      sym = reinterpret_cast<Symbol *>(make<SymbolUnion>());
+      symVectorKeys.push_back(nextKey(shard));
+      symVector.push_back(sym);
+    }
     p.first->second = sym;
   }
 
@@ -47,18 +66,86 @@ std::pair<Symbol *, bool> SymbolTable::insert(CachedHashStringRef name,
   return {sym, p.second};
 }
 
-namespace {
-struct DuplicateSymbolDiag {
-  const InputFile *file1;
-  const InputSection *isec1;
-  uint64_t value1;
-  const InputFile *file2;
-  const InputSection *isec2;
-  uint64_t value2;
-  const Symbol *sym;
-};
-SmallVector<DuplicateSymbolDiag> dupSymDiags;
-} // namespace
+void SymbolTable::endBatch(bool sortByKey) {
+  TimeTraceScope timeScope("Merge batch symbols");
+  size_t totalAdded = 0;
+  for (const Shard &shard : shards)
+    totalAdded += shard.pending.size();
+
+  if (!sortByKey) {
+    symVector.reserve(symVector.size() + totalAdded);
+    symVectorKeys.reserve(symVectorKeys.size() + totalAdded);
+    for (Shard &shard : shards) {
+      for (const auto &[key, sym] : shard.pending) {
+        symVectorKeys.push_back(key);
+        symVector.push_back(sym);
+      }
+      shard.pending.clear();
+    }
+    ++batch;
+    return;
+  }
+
+  std::vector<std::pair<EventKey, Symbol *>> added;
+  added.reserve(totalAdded);
+  for (Shard &shard : shards) {
+    added.insert(added.end(), shard.pending.begin(), shard.pending.end());
+    shard.pending.clear();
+  }
+  parallelSort(added, llvm::less_first());
+
+  size_t oldSize = symVector.size();
+  symVectorKeys.reserve(oldSize + added.size());
+  symVector.reserve(oldSize + added.size());
+  for (const auto &[key, sym] : added) {
+    symVectorKeys.push_back(key);
+    symVector.push_back(sym);
+  }
+  if (oldSize && !added.empty() &&
+      added.front().first < symVectorKeys[oldSize - 1]) {
+    std::vector<size_t> order(symVector.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::inplace_merge(order.begin(), order.begin() + oldSize, order.end(),
+                       [&](size_t a, size_t b) {
+                         return symVectorKeys[a] < symVectorKeys[b];
+                       });
+    std::vector<Symbol *> syms(symVector.size());
+    std::vector<EventKey> keys(symVector.size());
+    for (size_t i = 0; i < order.size(); ++i) {
+      syms[i] = symVector[order[i]];
+      keys[i] = symVectorKeys[order[i]];
+    }
+    symVector = std::move(syms);
+    symVectorKeys = std::move(keys);
+  }
+  ++batch;
+}
+
+void SymbolTable::beginParallelReplay() {
+  assert(!parallelReplay);
+  parallelReplay = true;
+  Defined::deferIsecRegistration = true;
+}
+
+void SymbolTable::finishParallelReplay() {
+  assert(parallelReplay);
+  parallelReplay = false;
+  Defined::deferIsecRegistration = false;
+}
+
+std::vector<SymbolTable::Transplant> SymbolTable::takeTransplants() {
+  std::vector<Transplant> transplants;
+  for (Shard &shard : shards) {
+    transplants.insert(transplants.end(), shard.transplants.begin(),
+                       shard.transplants.end());
+    shard.transplants.clear();
+  }
+  if (transplants.size() > 1)
+    parallelSort(transplants, [](const Transplant &a, const Transplant &b) {
+      return a.key < b.key;
+    });
+  return transplants;
+}
 
 // Move local symbols at \p fromOff in \p fromIsec into \p toIsec, unless that
 // symbol is \p skip, in which case we just remove it.
@@ -98,6 +185,28 @@ static void transplantSymbolsAtOffset(InputSection *fromIsec,
   });
 }
 
+void SymbolTable::transplantSymbols(Shard &shard, InputSection *fromIsec,
+                                    Symbol *targetSym, Defined *skip,
+                                    uint64_t fromOff) {
+  utils::atomicRef(cast<ConcatInputSection>(fromIsec)->wasCoalesced)
+      .store(true, std::memory_order_relaxed);
+  if (llvm::any_of(fromIsec->symbols, [&](Defined *d) {
+        return d == skip || (!d->isExternal() && d->value == fromOff);
+      }))
+    shard.transplants.push_back(
+        {nextKey(shard), fromIsec, targetSym, skip, fromOff});
+}
+
+void SymbolTable::applyTransplant(const Transplant &t) {
+  auto *winner = dyn_cast<Defined>(t.targetSym);
+  if (winner && winner->isec())
+    transplantSymbolsAtOffset(t.fromIsec, winner->isec(), t.skip, t.fromOff,
+                              winner->value);
+  else if (t.skip)
+    llvm::erase_if(t.fromIsec->symbols,
+                   [&](Defined *d) { return d == t.skip; });
+}
+
 Defined *SymbolTable::addDefined(CachedHashStringRef hashedName,
                                  InputFile *file, InputSection *isec,
                                  uint64_t value, uint64_t size, bool isWeakDef,
@@ -105,6 +214,7 @@ Defined *SymbolTable::addDefined(CachedHashStringRef hashedName,
                                  bool isReferencedDynamically, bool noDeadStrip,
                                  bool isWeakDefCanBeHidden, bool isCold) {
   StringRef name = hashedName.val();
+  Shard &shard = shardFor(hashedName);
   bool overridesWeakDef = false;
   auto [s, wasInserted] = insert(hashedName, file);
 
@@ -124,15 +234,16 @@ Defined *SymbolTable::addDefined(CachedHashStringRef hashedName,
           defined->cold |= isCold;
         }
         if (auto concatIsec = dyn_cast_or_null<ConcatInputSection>(isec)) {
-          concatIsec->wasCoalesced = true;
-          // Any local symbols that alias the coalesced symbol should be moved
-          // into the prevailing section. Note that we have sorted the symbols
-          // in ObjFile::parseSymbolsPrepare() such that extern weak symbols
-          // appear last, so we don't need to worry about subsequent symbols
-          // being added to an already-coalesced section.
-          if (defined->isec())
-            transplantSymbolsAtOffset(concatIsec, defined->isec(),
-                                      /*skip=*/nullptr, value, defined->value);
+          if (parallelReplay) {
+            transplantSymbols(shard, concatIsec, defined, /*skip=*/nullptr,
+                              value);
+          } else {
+            concatIsec->wasCoalesced = true;
+            if (defined->isec())
+              transplantSymbolsAtOffset(concatIsec, defined->isec(),
+                                        /*skip=*/nullptr, value,
+                                        defined->value);
+          }
         }
         return defined;
       }
@@ -140,14 +251,19 @@ Defined *SymbolTable::addDefined(CachedHashStringRef hashedName,
       if (defined->isWeakDef()) {
         if (auto concatIsec =
                 dyn_cast_or_null<ConcatInputSection>(defined->isec())) {
-          concatIsec->wasCoalesced = true;
-          if (isec)
-            transplantSymbolsAtOffset(concatIsec, isec, defined, defined->value,
-                                      value);
+          if (parallelReplay) {
+            transplantSymbols(shard, concatIsec, s, defined, defined->value);
+          } else {
+            concatIsec->wasCoalesced = true;
+            if (isec)
+              transplantSymbolsAtOffset(concatIsec, isec, defined,
+                                        defined->value, value);
+          }
         }
       } else {
-        dupSymDiags.push_back({defined->getFile(), defined->originalIsec,
-                               defined->value, file, isec, value, defined});
+        shard.dupSymDiags.push_back({nextKey(shard), defined->getFile(),
+                                     defined->originalIsec, defined->value,
+                                     file, isec, value, defined});
       }
 
     } else if (auto *dysym = dyn_cast<DylibSymbol>(s)) {
@@ -432,6 +548,20 @@ MapVector<const Undefined *, UndefinedDiag> undefs;
 } // namespace
 
 void macho::reportPendingDuplicateSymbols() {
+  symtab->reportDuplicateSymbols();
+}
+
+void SymbolTable::reportDuplicateSymbols() {
+  std::vector<DuplicateSymbolDiag> dupSymDiags;
+  for (Shard &shard : shards) {
+    dupSymDiags.insert(dupSymDiags.end(), shard.dupSymDiags.begin(),
+                       shard.dupSymDiags.end());
+    shard.dupSymDiags.clear();
+  }
+  llvm::sort(dupSymDiags,
+             [](const DuplicateSymbolDiag &a, const DuplicateSymbolDiag &b) {
+               return a.key < b.key;
+             });
   for (const auto &duplicate : dupSymDiags) {
     if (!config->deadStripDuplicates || duplicate.sym->isLive()) {
       StringRef name = duplicate.sym->getName();
