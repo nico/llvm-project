@@ -178,6 +178,8 @@ public:
   ArrayRef<uint8_t> getOptimizationHints() const;
   template <class LP> void parsePrepare();
   template <class LP> void parseFinish();
+  template <class LP> bool parseSymbolsFinish();
+  template <class LP> void finishParseParallel();
   template <class LP> void scan(std::vector<NameEntry *> &hits);
   template <class LP>
   void parseLinkerOptions(llvm::SmallVectorImpl<StringRef> &LinkerOptions);

@@ -1380,9 +1380,7 @@ template <class LP> void ObjFile::parsePrepare() {
   }
 }
 
-// The sequential half of parsing: symbol table insertion, unwind registration,
-// and debug info, running in file order.
-template <class LP> void ObjFile::parseFinish() {
+template <class LP> bool ObjFile::parseSymbolsFinish() {
   using Header = typename LP::mach_header;
   using SegmentCommand = typename LP::segment_command;
   using SectionHeader = typename LP::section;
@@ -1392,9 +1390,9 @@ template <class LP> void ObjFile::parseFinish() {
   auto *hdr = reinterpret_cast<const Header *>(mb.getBufferStart());
 
   if (!compatArch)
-    return;
+    return false;
   if (!(compatArch = compatWithTargetArch(this, hdr)))
-    return;
+    return false;
 
   unprocessedLCLinkerOptions.append(lcLinkerOptions);
   lcLinkerOptions.clear();
@@ -1416,12 +1414,22 @@ template <class LP> void ObjFile::parseFinish() {
       warn(toString(this) + ": missing MH_SUBSECTIONS_VIA_SYMBOLS");
     parseSymbols<LP>(nList);
   }
-  // The relocations may refer to the symbols, so we parse them after we have
-  // parsed all the symbols.
-  //
-  // Parse sections that are consumed by registerCompactUnwind() and
-  // registerEhFrames() immediately. The rest can be deferred to be done in
-  // parallel.
+  return true;
+}
+
+template <class LP> void ObjFile::finishParseParallel() {
+  using Header = typename LP::mach_header;
+  using SegmentCommand = typename LP::segment_command;
+  using SectionHeader = typename LP::section;
+
+  auto *hdr = reinterpret_cast<const Header *>(mb.getBufferStart());
+  ArrayRef<SectionHeader> sectionHeaders;
+  if (const load_command *cmd = findCommand(hdr, LP::segmentLCType)) {
+    auto *c = reinterpret_cast<const SegmentCommand *>(cmd);
+    sectionHeaders = ArrayRef<SectionHeader>{
+        reinterpret_cast<const SectionHeader *>(c + 1), c->nsects};
+  }
+
   for (size_t i = 0, n = sections.size(); i < n; ++i)
     if (!sections[i]->subsections.empty() && isUnwindSection(*sections[i]))
       parseRelocations(sectionHeaders, sectionHeaders[i], *sections[i]);
@@ -1442,6 +1450,12 @@ template <class LP> void ObjFile::parseFinish() {
     registerCompactUnwind(*compactUnwindSection);
   if (ehFrameSection)
     registerEhFrames(*ehFrameSection);
+}
+
+// The half that inserts into the symbol table, and so has to run in file order.
+template <class LP> void ObjFile::parseFinish() {
+  if (parseSymbolsFinish<LP>())
+    finishParseParallel<LP>();
 }
 
 template <class LP> static bool objectDefinesObjCClass(MemoryBufferRef mb) {
@@ -1566,7 +1580,7 @@ void ObjFile::parseDebugInfo() {
 
   // We do not re-use the context from getDwarf() here as that function
   // constructs an expensive DWARFCache object.
-  auto *ctx = make<DWARFContext>(
+  auto *ctx = makeThreadLocal<DWARFContext>(
       std::move(dObj), "",
       [&](Error err) {
         warn(toString(this) + ": " + toString(std::move(err)));
@@ -1716,9 +1730,12 @@ void ObjFile::registerCompactUnwind(Section &compactUnwindSection) {
           continue;
         }
 
-        d = make<Defined>(saver().save(Twine("Lcu.") + referentIsec->getName() +
-                                       "." + Twine::utohexstr(add)),
-                          this, referentIsec, add,
+        thread_local BumpPtrAllocator tlAlloc;
+        StringSaver tlSaver(tlAlloc);
+        d = makeThreadLocal<Defined>(
+            tlSaver.save(Twine("Lcu.") + referentIsec->getName() + "." +
+                         Twine::utohexstr(add)),
+            this, referentIsec, add,
                           /*size=*/0, /*isWeakDef=*/false,
                           /*isExternal=*/false, /*isPrivateExtern=*/false,
                           /*includeInSymtab=*/false,
@@ -1930,7 +1947,7 @@ void ObjFile::registerEhFrames(Section &ehFrameSection) {
     // that all EH frames have an associated symbol so that we can generate
     // subtractor relocs that reference them.
     if (isec->symbols.size() == 0)
-      make<Defined>("EH_Frame", isec->getFile(), isec, /*value=*/0,
+      makeThreadLocal<Defined>("EH_Frame", isec->getFile(), isec, /*value=*/0,
                     isec->getSize(), /*isWeakDef=*/false, /*isExternal=*/false,
                     /*isPrivateExtern=*/false, /*includeInSymtab=*/false,
                     /*isReferencedDynamically=*/false,
@@ -2014,7 +2031,7 @@ void ObjFile::registerEhFrames(Section &ehFrameSection) {
       // to register the unwind entry under same symbol.
       // This is not particularly efficient, but we should run into this case
       // infrequently (only when handling the output of `ld -r`).
-      if (funcSym->isec())
+      if (funcSym && funcSym->getFile() == this && funcSym->isec())
         funcSym = findSymbolAtOffset(cast<ConcatInputSection>(funcSym->isec()),
                                      funcSym->value);
     } else {
@@ -3242,10 +3259,41 @@ void macho::loadInputs() {
 
     // Add non-lazy files first, then newly loaded lazy files, in input order.
     TimeTraceScope timeScope("Add symbols");
-    for (InputFile *file : notLazy)
-      parseInput(file);
-    for (InputFile *file : loaded)
-      parseInput(file);
+    if (parallel::strategy.ThreadsRequested == 1) {
+      for (InputFile *file : notLazy)
+        parseInput(file);
+      for (InputFile *file : loaded)
+        parseInput(file);
+    } else {
+      std::vector<ObjFile *> objsToFinish;
+      objsToFinish.reserve(notLazy.size() + loaded.size());
+      auto addOne = [&](InputFile *file) {
+        if (auto *obj = dyn_cast<ObjFile>(file)) {
+          bool ok = target->wordSize == 8 ? obj->parseSymbolsFinish<LP64>()
+                                          : obj->parseSymbolsFinish<ILP32>();
+          if (ok)
+            objsToFinish.push_back(obj);
+        } else {
+          parseInput(file);
+        }
+      };
+      {
+        TimeTraceScope symScope("Serial symbol insert");
+        for (InputFile *file : notLazy)
+          addOne(file);
+        for (InputFile *file : loaded)
+          addOne(file);
+      }
+      {
+        TimeTraceScope finScope("Finish obj parse");
+        parallelForEach(objsToFinish, [](ObjFile *obj) {
+          if (target->wordSize == 8)
+            obj->finishParseParallel<LP64>();
+          else
+            obj->finishParseParallel<ILP32>();
+        });
+      }
+    }
   }
 }
 
