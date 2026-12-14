@@ -11,11 +11,13 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/TableGen/TableGenBackend.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ManagedStatic.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/TableGen/Error.h"
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
@@ -51,11 +53,18 @@ struct OptCreatorT {
 } // namespace
 
 static ManagedStatic<cl::opt<FnT>, OptCreatorT> CallbackFunction;
+static ManagedStatic<StringMap<FnT>> CallbackRegistry;
+
+static cl::list<std::string> MultiEmit(
+    "multi-emit",
+    cl::desc("Emit additional <backend>=<output> files from the parsed input"),
+    cl::value_desc("backend=path"));
 
 Opt::Opt(StringRef Name, FnT CB, StringRef Desc, bool ByDefault) {
   if (ByDefault)
     CallbackFunction->setInitialValue(CB);
   CallbackFunction->getParser().addLiteralOption(Name, CB, Desc);
+  (*CallbackRegistry)[Name] = CB;
 }
 
 /// Apply callback specified on the command line. Returns true if no callback
@@ -64,18 +73,49 @@ bool llvm::TableGen::Emitter::ApplyCallback(const RecordKeeper &Records,
                                             TableGenOutputFiles &OutFiles,
                                             StringRef FilenamePrefix) {
   FnT Fn = CallbackFunction->getValue();
+  bool Applied = false;
   if (Fn.SingleFileGenerator) {
     std::string S;
     raw_string_ostream OS(S);
     Fn.SingleFileGenerator(Records, OS);
     OutFiles = {std::move(S), {}};
-    return false;
-  }
-  if (Fn.MultiFileGenerator) {
+    Applied = true;
+  } else if (Fn.MultiFileGenerator) {
     OutFiles = Fn.MultiFileGenerator(FilenamePrefix, Records);
-    return false;
+    Applied = true;
   }
-  return true;
+  if (!Applied)
+    return true;
+
+  for (const std::string &Spec : MultiEmit) {
+    auto [BackendName, OutputPath] = StringRef(Spec).split('=');
+    if (OutputPath.empty())
+      PrintFatalError("expected <backend>=<path> for -multi-emit: " + Spec);
+    auto It = CallbackRegistry->find(BackendName);
+    if (It == CallbackRegistry->end())
+      PrintFatalError("unknown TableGen backend for -multi-emit: " +
+                      BackendName);
+    FnT ExtraFn = It->second;
+    if (ExtraFn.SingleFileGenerator) {
+      std::string S;
+      raw_string_ostream OS(S);
+      ExtraFn.SingleFileGenerator(Records, OS);
+      OutFiles.AdditionalFiles.emplace(OutputPath.str(), std::move(S));
+    } else if (ExtraFn.MultiFileGenerator) {
+      TableGenOutputFiles ExtraOut = ExtraFn.MultiFileGenerator(
+          sys::path::stem(OutputPath), Records);
+      OutFiles.AdditionalFiles.emplace(OutputPath.str(),
+                                       std::move(ExtraOut.MainFile));
+      for (auto &[SubSuffix, SubContent] : ExtraOut.AdditionalFiles) {
+        SmallString<128> SubPath(OutputPath);
+        sys::path::replace_extension(SubPath, "");
+        SubPath.append(SubSuffix);
+        OutFiles.AdditionalFiles.emplace(SubPath.str().str(),
+                                         std::move(SubContent));
+      }
+    }
+  }
+  return false;
 }
 
 static void printLine(raw_ostream &OS, const Twine &Prefix, char Fill,

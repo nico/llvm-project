@@ -1,18 +1,56 @@
 import("//llvm/utils/TableGen/tablegen.gni")
 
-tablegen("X86GenAsmMatcher") {
+tablegen("X86GenFastISel") {
+  visibility = [
+    ":LLVMX86CodeGen",
+    ":X86GenAsmMatcher",
+    ":X86GenCallingConv",
+    ":X86GenGlobalISel",
+    ":X86GenInstrMapping",
+    ":X86GenRegisterBank",
+    ":X86GenSDNodeInfo",
+  ]
+  args = [ "-gen-fast-isel" ]
+  td_file = "X86.td"
+  extra_outputs = [
+    [
+      "gen-global-isel",
+      "X86GenGlobalISel.inc",
+    ],
+    [
+      "gen-asm-matcher",
+      "X86GenAsmMatcher.inc",
+    ],
+    [
+      "gen-callingconv",
+      "X86GenCallingConv.inc",
+    ],
+    [
+      "gen-x86-instr-mapping",
+      "X86GenInstrMapping.inc",
+    ],
+    [
+      "gen-register-bank",
+      "X86GenRegisterBank.inc",
+    ],
+    [
+      "gen-sd-node-info",
+      "X86GenSDNodeInfo.inc",
+    ],
+  ]
+}
+
+group("X86GenAsmMatcher") {
   visibility = [
     ":LLVMX86CodeGen",
     "AsmParser",
   ]
-  args = [ "-gen-asm-matcher" ]
-  td_file = "X86.td"
+  public_deps = [ ":X86GenFastISel" ]
 }
 
-tablegen("X86GenCallingConv") {
+group("X86GenCallingConv") {
   visibility = [ ":LLVMX86CodeGen" ]
-  args = [ "-gen-callingconv" ]
-  td_file = "X86.td"
+  public_deps = [ ":X86GenFastISel" ]
 }
 
 tablegen("X86GenDAGISel") {
@@ -21,19 +59,12 @@ tablegen("X86GenDAGISel") {
   td_file = "X86.td"
 }
 
-tablegen("X86GenInstrMapping") {
+group("X86GenInstrMapping") {
   visibility = [
     ":LLVMX86CodeGen",
     "AsmParser",
   ]
-  args = [ "-gen-x86-instr-mapping" ]
-  td_file = "X86.td"
-}
-
-tablegen("X86GenFastISel") {
-  visibility = [ ":LLVMX86CodeGen" ]
-  args = [ "-gen-fast-isel" ]
-  td_file = "X86.td"
+  public_deps = [ ":X86GenFastISel" ]
 }
 
 tablegen("X86GenFoldTables") {
@@ -45,26 +76,23 @@ tablegen("X86GenFoldTables") {
   td_file = "X86.td"
 }
 
-tablegen("X86GenGlobalISel") {
+group("X86GenGlobalISel") {
   visibility = [ ":LLVMX86CodeGen" ]
-  args = [ "-gen-global-isel" ]
-  td_file = "X86.td"
+  public_deps = [ ":X86GenFastISel" ]
 }
 
-tablegen("X86GenRegisterBank") {
+group("X86GenRegisterBank") {
   visibility = [ ":LLVMX86CodeGen" ]
-  args = [ "-gen-register-bank" ]
-  td_file = "X86.td"
+  public_deps = [ ":X86GenFastISel" ]
 }
 
-tablegen("X86GenSDNodeInfo") {
+group("X86GenSDNodeInfo") {
   visibility = [
     ":LLVMX86CodeGen",
     "//bolt/unittests/Core:CoreTests",
     "//llvm//unittests/Target/X86:X86Tests",
   ]
-  args = [ "-gen-sd-node-info" ]
-  td_file = "X86.td"
+  public_deps = [ ":X86GenFastISel" ]
 }
 
 tablegen("X86GenPreLegalizeGICombiner") {

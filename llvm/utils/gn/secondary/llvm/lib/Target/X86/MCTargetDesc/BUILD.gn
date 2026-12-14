@@ -1,45 +1,62 @@
 import("//llvm/utils/TableGen/tablegen.gni")
 
-tablegen("X86GenAsmWriter") {
-  visibility = [ ":MCTargetDesc" ]
-  args = [ "-gen-asm-writer" ]
-  td_file = "../X86.td"
-}
-
 tablegen("X86GenAsmWriter1") {
-  visibility = [ ":MCTargetDesc" ]
+  visibility = [
+    ":MCTargetDesc",
+    ":X86GenMnemonicTables",
+  ]
   args = [
     "-gen-asm-writer",
     "-asmwriternum=1",
   ]
   td_file = "../X86.td"
+  extra_outputs = [
+    [
+      "gen-x86-mnemonic-tables",
+      "X86GenMnemonicTables.inc",
+    ],
+  ]
+}
+
+group("X86GenMnemonicTables") {
+  visibility = [ ":MCTargetDesc" ]
+  public_deps = [ ":X86GenAsmWriter1" ]
 }
 
 tablegen("X86GenInstrInfo") {
-  visibility = [ ":MCTargetDesc" ]
+  visibility = [
+    ":MCTargetDesc",
+    ":X86GenAsmWriter",
+    ":X86GenRegisterInfo",
+  ]
   args = [ "-gen-instr-info" ]
   td_file = "../X86.td"
+  extra_outputs = [
+    [
+      "gen-register-info",
+      "X86GenRegisterInfo.inc",
+    ],
+    [
+      "gen-asm-writer",
+      "X86GenAsmWriter.inc",
+    ],
+  ]
 }
 
-tablegen("X86GenMnemonicTables") {
+group("X86GenAsmWriter") {
   visibility = [ ":MCTargetDesc" ]
-  args = [
-    "-gen-x86-mnemonic-tables",
-    "-asmwriternum=1",
-  ]
-  td_file = "../X86.td"
+  public_deps = [ ":X86GenInstrInfo" ]
+}
+
+group("X86GenRegisterInfo") {
+  visibility = [ ":MCTargetDesc" ]
+  public_deps = [ ":X86GenInstrInfo" ]
 }
 
 tablegen("X86MCOptions") {
   visibility = [ ":MCTargetDesc" ]
   args = [ "-gen-opt-parser-defs" ]
   td_file = "X86MCOptions.td"
-}
-
-tablegen("X86GenRegisterInfo") {
-  visibility = [ ":MCTargetDesc" ]
-  args = [ "-gen-register-info" ]
-  td_file = "../X86.td"
 }
 
 tablegen("X86GenSubtargetInfo") {

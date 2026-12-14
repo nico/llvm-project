@@ -91,6 +91,14 @@ template("tablegen") {
              td_file,
            ] + invoker.args
     outputs = [ gen_output ]
+    if (defined(invoker.extra_outputs)) {
+      foreach(pair, invoker.extra_outputs) {
+        extra_out = "$target_gen_dir/" + pair[1]
+        outputs += [ extra_out ]
+        args += [ "-multi-emit=" + pair[0] + "=" +
+                  rebase_path(extra_out, root_build_dir) ]
+      }
+    }
 
     # Let targets depending on this find the generated file.
     public_configs = [ ":$config_name" ]
