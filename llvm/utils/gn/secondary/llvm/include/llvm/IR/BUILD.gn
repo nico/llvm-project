@@ -1,4 +1,5 @@
 import("//llvm/utils/TableGen/tablegen.gni")
+import("//llvm/utils/gn/build/compiled_action.gni")
 
 tablegen("Attributes") {
   visibility = [ ":public_tablegen" ]
@@ -12,111 +13,155 @@ tablegen("RuntimeLibcalls") {
   tblgen_target = "//llvm/utils/TableGen:llvm-min-tblgen"
 }
 
-tablegen("IntrinsicImpl") {
-  visibility = [ "//llvm/lib/IR" ]
-  args = [ "-gen-intrinsic-impl" ]
-  td_file = "Intrinsics.td"
-  tblgen_target = "//llvm/utils/TableGen:llvm-min-tblgen"
+arch_intrinsics = [
+  [
+    "IntrinsicsAArch64",
+    "aarch64",
+  ],
+  [
+    "IntrinsicsAMDGPU",
+    "amdgcn",
+  ],
+  [
+    "IntrinsicsARM",
+    "arm",
+  ],
+  [
+    "IntrinsicsAVR",
+    "avr",
+  ],
+  [
+    "IntrinsicsBPF",
+    "bpf",
+  ],
+  [
+    "IntrinsicsDirectX",
+    "dx",
+  ],
+  [
+    "IntrinsicsHexagon",
+    "hexagon",
+  ],
+  [
+    "IntrinsicsLoongArch",
+    "loongarch",
+  ],
+  [
+    "IntrinsicsMips",
+    "mips",
+  ],
+  [
+    "IntrinsicsNVPTX",
+    "nvvm",
+  ],
+  [
+    "IntrinsicsPISA",
+    "pisa",
+  ],
+  [
+    "IntrinsicsPowerPC",
+    "ppc",
+  ],
+  [
+    "IntrinsicsR600",
+    "r600",
+  ],
+  [
+    "IntrinsicsRISCV",
+    "riscv",
+  ],
+  [
+    "IntrinsicsS390",
+    "s390",
+  ],
+  [
+    "IntrinsicsSPIRV",
+    "spv",
+  ],
+  [
+    "IntrinsicsVE",
+    "ve",
+  ],
+  [
+    "IntrinsicsWebAssembly",
+    "wasm",
+  ],
+  [
+    "IntrinsicsX86",
+    "x86",
+  ],
+  [
+    "IntrinsicsXCore",
+    "xcore",
+  ],
+]
+
+config("intrinsics_all_config") {
+  visibility = [ ":intrinsics_all" ]
+  include_dirs = [
+    target_gen_dir,
+    root_build_dir,
+  ]
 }
 
-tablegen("IntrinsicEnums") {
-  visibility = [ ":public_tablegen" ]
-  args = [ "-gen-intrinsic-enums" ]
-  td_file = "Intrinsics.td"
-  tblgen_target = "//llvm/utils/TableGen:llvm-min-tblgen"
-}
-
-template("gen_arch_intrinsics") {
-  tablegen(target_name) {
-    visibility = [ ":public_tablegen" ]
-    output_name = "$target_name.h"
-    args = [
-      "-gen-intrinsic-enums",
-      "-intrinsic-prefix=${invoker.intrinsic_prefix}",
-    ]
-    td_file = "Intrinsics.td"
-    tblgen_target = "//llvm/utils/TableGen:llvm-min-tblgen"
+compiled_action("intrinsics_all") {
+  visibility = [
+    ":IntrinsicEnums",
+    ":IntrinsicImpl",
+    ":public_tablegen",
+  ]
+  foreach(pair, arch_intrinsics) {
+    visibility += [ ":${pair[0]}" ]
   }
+  tool = "//llvm/utils/TableGen:llvm-min-tblgen"
+  td_file = "Intrinsics.td"
+  inputs = [ td_file ]
+  main_output = "$target_gen_dir/IntrinsicEnums.inc"
+  impl_output = "$target_gen_dir/IntrinsicImpl.inc"
+  depfile = "$main_output.d"
+  outputs = [
+    main_output,
+    impl_output,
+  ]
+  rebased_td = rebase_path(td_file, root_build_dir)
+  args = [
+    "--write-if-changed",
+    "-I",
+    rebase_path("//llvm/include", root_build_dir),
+    "-I",
+    get_path_info(rebased_td, "dir"),
+    "-d",
+    rebase_path(depfile, root_build_dir),
+    "-o",
+    rebase_path(main_output, root_build_dir),
+    rebased_td,
+    "-gen-all-intrinsics",
+    "-intrinsic-impl-output=" + rebase_path(impl_output, root_build_dir),
+  ]
+  foreach(pair, arch_intrinsics) {
+    arch_out = "$target_gen_dir/${pair[0]}.h"
+    outputs += [ arch_out ]
+    args += [ "-intrinsic-output=${pair[1]}=" +
+              rebase_path(arch_out, root_build_dir) ]
+  }
+  public_configs = [ ":intrinsics_all_config" ]
 }
 
-gen_arch_intrinsics("IntrinsicsAArch64") {
-  intrinsic_prefix = "aarch64"
+group("IntrinsicImpl") {
+  visibility = [ "//llvm/lib/IR" ]
+  public_deps = [ ":intrinsics_all" ]
 }
 
-gen_arch_intrinsics("IntrinsicsAMDGPU") {
-  intrinsic_prefix = "amdgcn"
+group("IntrinsicEnums") {
+  visibility = [ ":public_tablegen" ]
+  public_deps = [ ":intrinsics_all" ]
 }
 
-gen_arch_intrinsics("IntrinsicsARM") {
-  intrinsic_prefix = "arm"
-}
-
-gen_arch_intrinsics("IntrinsicsAVR") {
-  intrinsic_prefix = "avr"
-}
-
-gen_arch_intrinsics("IntrinsicsBPF") {
-  intrinsic_prefix = "bpf"
-}
-
-gen_arch_intrinsics("IntrinsicsDirectX") {
-  intrinsic_prefix = "dx"
-}
-
-gen_arch_intrinsics("IntrinsicsHexagon") {
-  intrinsic_prefix = "hexagon"
-}
-
-gen_arch_intrinsics("IntrinsicsLoongArch") {
-  intrinsic_prefix = "loongarch"
-}
-
-gen_arch_intrinsics("IntrinsicsMips") {
-  intrinsic_prefix = "mips"
-}
-
-gen_arch_intrinsics("IntrinsicsNVPTX") {
-  intrinsic_prefix = "nvvm"
-}
-
-gen_arch_intrinsics("IntrinsicsPISA") {
-  intrinsic_prefix = "pisa"
-}
-
-gen_arch_intrinsics("IntrinsicsPowerPC") {
-  intrinsic_prefix = "ppc"
-}
-
-gen_arch_intrinsics("IntrinsicsR600") {
-  intrinsic_prefix = "r600"
-}
-
-gen_arch_intrinsics("IntrinsicsRISCV") {
-  intrinsic_prefix = "riscv"
-}
-
-gen_arch_intrinsics("IntrinsicsS390") {
-  intrinsic_prefix = "s390"
-}
-
-gen_arch_intrinsics("IntrinsicsSPIRV") {
-  intrinsic_prefix = "spv"
-}
-
-gen_arch_intrinsics("IntrinsicsVE") {
-  intrinsic_prefix = "ve"
-}
-
-gen_arch_intrinsics("IntrinsicsWebAssembly") {
-  intrinsic_prefix = "wasm"
-}
-
-gen_arch_intrinsics("IntrinsicsX86") {
-  intrinsic_prefix = "x86"
-}
-
-gen_arch_intrinsics("IntrinsicsXCore") {
-  intrinsic_prefix = "xcore"
+foreach(pair, arch_intrinsics) {
+  group(pair[0]) {
+    visibility = [ ":public_tablegen" ]
+    public_deps = [ ":intrinsics_all" ]
+  }
 }
 
 # Groups all tablegen() calls that create .inc files that are included in
@@ -128,33 +173,11 @@ group("public_tablegen") {
     # IR's public headers include Attributes.inc.
     ":Attributes",
 
-    # IR's public headers include IntrinsicEnums.inc.
-    ":IntrinsicEnums",
+    # IR's public headers include IntrinsicEnums.inc (generated with all
+    # Intrinsics<Arch>.h headers and IntrinsicImpl.inc in one pass).
+    ":intrinsics_all",
 
     # IR's public headers include RuntimeLibcalls.inc.
     ":RuntimeLibcalls",
-
-    # FIXME: These are only included from .cpp files at first glance.
-    # Try removing them from the public_tablegen target.
-    ":IntrinsicsAArch64",
-    ":IntrinsicsAMDGPU",
-    ":IntrinsicsARM",
-    ":IntrinsicsAVR",
-    ":IntrinsicsBPF",
-    ":IntrinsicsDirectX",
-    ":IntrinsicsHexagon",
-    ":IntrinsicsLoongArch",
-    ":IntrinsicsMips",
-    ":IntrinsicsNVPTX",
-    ":IntrinsicsPISA",
-    ":IntrinsicsPowerPC",
-    ":IntrinsicsR600",
-    ":IntrinsicsRISCV",
-    ":IntrinsicsS390",
-    ":IntrinsicsSPIRV",
-    ":IntrinsicsVE",
-    ":IntrinsicsWebAssembly",
-    ":IntrinsicsX86",
-    ":IntrinsicsXCore",
   ]
 }

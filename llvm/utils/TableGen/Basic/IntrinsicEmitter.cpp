@@ -43,18 +43,31 @@ static cl::opt<std::string>
     IntrinsicPrefix("intrinsic-prefix",
                     cl::desc("Generate intrinsics with this target prefix"),
                     cl::value_desc("target prefix"), cl::cat(GenIntrinsicCat));
+static cl::list<std::string> IntrinsicOutputs(
+    "intrinsic-output",
+    cl::desc("Additional <prefix>=<path> outputs for -gen-all-intrinsics"),
+    cl::value_desc("prefix=path"), cl::cat(GenIntrinsicCat));
+static cl::opt<std::string> IntrinsicImplOutput(
+    "intrinsic-impl-output",
+    cl::desc("Output path for IntrinsicImpl.inc in -gen-all-intrinsics"),
+    cl::value_desc("path"), cl::cat(GenIntrinsicCat));
 
 namespace {
 class IntrinsicEmitter {
+protected:
   const RecordKeeper &Records;
 
 public:
   IntrinsicEmitter(const RecordKeeper &R) : Records(R) {}
 
   void run(raw_ostream &OS, bool Enums);
+  void emitEnums(const CodeGenIntrinsicTable &Ints, raw_ostream &OS,
+                 StringRef Prefix);
+  void emitImpl(const CodeGenIntrinsicTable &Ints, raw_ostream &OS);
 
-  void EmitEnumInfo(const CodeGenIntrinsicTable &Ints, raw_ostream &OS);
-  void EmitAnyKindEnums(raw_ostream &OS);
+  void EmitEnumInfo(const CodeGenIntrinsicTable &Ints, raw_ostream &OS,
+                    StringRef Prefix);
+  void EmitAnyKindEnums(raw_ostream &OS, StringRef Prefix);
   void EmitIITInfo(raw_ostream &OS);
   void EmitTargetInfo(const CodeGenIntrinsicTable &Ints, raw_ostream &OS);
   void EmitIntrinsicToNameTable(const CodeGenIntrinsicTable &Ints,
@@ -90,77 +103,115 @@ public:
   void run(raw_ostream &OS) { IntrinsicEmitter::run(OS, Enums); }
 };
 
+class IntrinsicAllEmitter : public IntrinsicEmitter {
+public:
+  IntrinsicAllEmitter(const RecordKeeper &R) : IntrinsicEmitter(R) {}
+  TableGenOutputFiles run(StringRef /*FilenamePrefix*/) {
+    TableGenOutputFiles OutFiles;
+    CodeGenIntrinsicTable Ints(Records);
+    {
+      raw_string_ostream OS(OutFiles.MainFile);
+      emitEnums(Ints, OS, "");
+    }
+    if (!IntrinsicImplOutput.empty()) {
+      std::string S;
+      raw_string_ostream OS(S);
+      emitImpl(Ints, OS);
+      OutFiles.AdditionalFiles.emplace(IntrinsicImplOutput, std::move(S));
+    }
+    for (const std::string &Spec : IntrinsicOutputs) {
+      auto [Prefix, Path] = StringRef(Spec).split('=');
+      if (Path.empty())
+        PrintFatalError("expected <prefix>=<path> for -intrinsic-output: " +
+                        Spec);
+      std::string S;
+      raw_string_ostream OS(S);
+      emitEnums(Ints, OS, Prefix);
+      OutFiles.AdditionalFiles.emplace(Path.str(), std::move(S));
+    }
+    return OutFiles;
+  }
+};
+
 } // End anonymous namespace
 
 //===----------------------------------------------------------------------===//
 // IntrinsicEmitter Implementation
 //===----------------------------------------------------------------------===//
 
-void IntrinsicEmitter::run(raw_ostream &OS, bool Enums) {
+void IntrinsicEmitter::emitEnums(const CodeGenIntrinsicTable &Ints,
+                                 raw_ostream &OS, StringRef Prefix) {
+  emitSourceFileHeader("Intrinsic Function Source Fragment", OS);
+  // Emit the enum information.
+  EmitEnumInfo(Ints, OS, Prefix);
+  // Emit AnyKind enums for Intrinsics.h.
+  EmitAnyKindEnums(OS, Prefix);
+}
+
+void IntrinsicEmitter::emitImpl(const CodeGenIntrinsicTable &Ints,
+                                raw_ostream &OS) {
   emitSourceFileHeader("Intrinsic Function Source Fragment", OS);
 
+  // Emit IIT_Info constants.
+  EmitIITInfo(OS);
+
+  // Emit the target metadata.
+  EmitTargetInfo(Ints, OS);
+
+  // Emit the intrinsic ID -> name table.
+  EmitIntrinsicToNameTable(Ints, OS);
+
+  // Emit the intrinsic ID -> required target features table.
+  EmitIntrinsicToTargetFeaturesTable(Ints, OS);
+
+  // Emit the intrinsic ID -> overload table.
+  EmitIntrinsicToOverloadTable(Ints, OS);
+
+  // Emit the intrinsic ID -> trivially scalarizable table.
+  EmitIntrinsicToScalarizableTable(Ints, OS);
+
+  // Emit the intrinsic declaration generator.
+  EmitGenerator(Ints, OS);
+
+  // Emit the intrinsic parameter attributes.
+  EmitAttributes(Ints, OS);
+
+  // Emit immediate argument range-set checks.
+  EmitImmArgRangeSetChecks(Ints, OS);
+
+  // Emit the intrinsic ID -> pretty print table.
+  EmitIntrinsicToPrettyPrintTable(Ints, OS);
+
+  // Emit Pretty Print attribute.
+  EmitPrettyPrintArguments(Ints, OS);
+
+  // Emit the default-argument values table and lookup function.
+  EmitDefaultArgValuesTable(Ints, OS);
+
+  // Emit code to translate Clang builtins into LLVM intrinsics.
+  EmitIntrinsicToBuiltinMap(Ints, true, OS);
+
+  // Emit code to translate MS builtins into LLVM intrinsics.
+  EmitIntrinsicToBuiltinMap(Ints, false, OS);
+}
+
+void IntrinsicEmitter::run(raw_ostream &OS, bool Enums) {
   CodeGenIntrinsicTable Ints(Records);
-
-  if (Enums) {
-    // Emit the enum information.
-    EmitEnumInfo(Ints, OS);
-
-    // Emit AnyKind enums for Intrinsics.h.
-    EmitAnyKindEnums(OS);
-  } else {
-    // Emit IIT_Info constants.
-    EmitIITInfo(OS);
-
-    // Emit the target metadata.
-    EmitTargetInfo(Ints, OS);
-
-    // Emit the intrinsic ID -> name table.
-    EmitIntrinsicToNameTable(Ints, OS);
-
-    // Emit the intrinsic ID -> required target features table.
-    EmitIntrinsicToTargetFeaturesTable(Ints, OS);
-
-    // Emit the intrinsic ID -> overload table.
-    EmitIntrinsicToOverloadTable(Ints, OS);
-
-    // Emit the intrinsic ID -> trivially scalarizable table.
-    EmitIntrinsicToScalarizableTable(Ints, OS);
-
-    // Emit the intrinsic declaration generator.
-    EmitGenerator(Ints, OS);
-
-    // Emit the intrinsic parameter attributes.
-    EmitAttributes(Ints, OS);
-
-    // Emit immediate argument range-set checks.
-    EmitImmArgRangeSetChecks(Ints, OS);
-
-    // Emit the intrinsic ID -> pretty print table.
-    EmitIntrinsicToPrettyPrintTable(Ints, OS);
-
-    // Emit Pretty Print attribute.
-    EmitPrettyPrintArguments(Ints, OS);
-
-    // Emit the default-argument values table and lookup function.
-    EmitDefaultArgValuesTable(Ints, OS);
-
-    // Emit code to translate Clang builtins into LLVM intrinsics.
-    EmitIntrinsicToBuiltinMap(Ints, true, OS);
-
-    // Emit code to translate MS builtins into LLVM intrinsics.
-    EmitIntrinsicToBuiltinMap(Ints, false, OS);
-  }
+  if (Enums)
+    emitEnums(Ints, OS, IntrinsicPrefix);
+  else
+    emitImpl(Ints, OS);
 }
 
 void IntrinsicEmitter::EmitEnumInfo(const CodeGenIntrinsicTable &Ints,
-                                    raw_ostream &OS) {
+                                    raw_ostream &OS, StringRef Prefix) {
   // Find the TargetSet for which to generate enums. There will be an initial
   // set with an empty target prefix which will include target independent
   // intrinsics like dbg.value.
   using TargetSet = CodeGenIntrinsicTable::TargetSet;
   const TargetSet *Set = nullptr;
   for (const auto &Target : Ints.getTargets()) {
-    if (Target.Name == IntrinsicPrefix) {
+    if (Target.Name == Prefix) {
       Set = &Target;
       break;
     }
@@ -168,9 +219,9 @@ void IntrinsicEmitter::EmitEnumInfo(const CodeGenIntrinsicTable &Ints,
   if (!Set) {
     // The first entry is for target independent intrinsics, so drop it.
     auto KnowTargets = Ints.getTargets().drop_front();
-    PrintFatalError([KnowTargets](raw_ostream &OS) {
-      OS << "tried to generate intrinsics for unknown target "
-         << IntrinsicPrefix << "\nKnown targets are: ";
+    PrintFatalError([KnowTargets, Prefix](raw_ostream &OS) {
+      OS << "tried to generate intrinsics for unknown target " << Prefix
+         << "\nKnown targets are: ";
       interleaveComma(KnowTargets, OS,
                       [&OS](const TargetSet &Target) { OS << Target.Name; });
       OS << '\n';
@@ -182,10 +233,10 @@ void IntrinsicEmitter::EmitEnumInfo(const CodeGenIntrinsicTable &Ints,
   std::optional<IncludeGuardEmitter> IncGuard;
   std::optional<NamespaceEmitter> NS;
 
-  if (IntrinsicPrefix.empty()) {
+  if (Prefix.empty()) {
     IfDef.emplace(OS, "GET_INTRINSIC_ENUM_VALUES");
   } else {
-    std::string UpperPrefix = StringRef(IntrinsicPrefix).upper();
+    std::string UpperPrefix = Prefix.upper();
     IncGuard.emplace(
         OS, formatv("LLVM_IR_INTRINSIC_{}_ENUMS_H", UpperPrefix).str());
     NS.emplace(OS, "llvm::Intrinsic");
@@ -213,14 +264,14 @@ void IntrinsicEmitter::EmitEnumInfo(const CodeGenIntrinsicTable &Ints,
   }
 
   // Emit num_intrinsics into the target neutral enum.
-  if (IntrinsicPrefix.empty())
+  if (Prefix.empty())
     OS << formatv("    num_intrinsics = {}\n", Ints.size() + 1);
   else
     OS << "}; // enum\n";
 }
 
-void IntrinsicEmitter::EmitAnyKindEnums(raw_ostream &OS) {
-  if (!IntrinsicPrefix.empty())
+void IntrinsicEmitter::EmitAnyKindEnums(raw_ostream &OS, StringRef Prefix) {
+  if (!Prefix.empty())
     return;
   IfDefEmitter IfDef(OS, "GET_INTRINSIC_ANYKIND_ENUMS");
 
@@ -1189,3 +1240,7 @@ static TableGen::Emitter::OptClass<IntrinsicEmitterOpt</*Enums=*/true>>
 
 static TableGen::Emitter::OptClass<IntrinsicEmitterOpt</*Enums=*/false>>
     Y("gen-intrinsic-impl", "Generate intrinsic implementation code");
+
+static TableGen::Emitter::MultiFileOptClass<IntrinsicAllEmitter>
+    Z("gen-all-intrinsics",
+      "Generate intrinsic enums, impl, and target headers in one pass");
