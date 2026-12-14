@@ -24,13 +24,18 @@
 #include "clang/Basic/Visibility.h"
 #include "llvm/ADT/FloatingPointMode.h"
 #include "llvm/ADT/StringRef.h"
-#include "llvm/BinaryFormat/DXContainer.h"
 #include "llvm/Frontend/OpenMP/OMPVersion.h"
-#include "llvm/Support/AllocToken.h"
 #include "llvm/TargetParser/Triple.h"
 #include <optional>
 #include <string>
 #include <vector>
+
+namespace llvm {
+enum class AllocTokenMode;
+namespace dxbc {
+enum class RootSignatureVersion;
+}
+} // namespace llvm
 
 namespace clang {
 
