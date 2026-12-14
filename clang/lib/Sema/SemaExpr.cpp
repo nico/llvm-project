@@ -81,7 +81,8 @@ using namespace sema;
 
 bool Sema::CanUseDecl(NamedDecl *D, bool TreatUnavailableAsInvalid) {
   // See if this is an auto-typed variable whose initializer we are parsing.
-  if (ParsingInitForAutoVars.count(D))
+  if (LLVM_UNLIKELY(!ParsingInitForAutoVars.empty()) &&
+      ParsingInitForAutoVars.count(D))
     return false;
 
   // See if this is a deleted function.
@@ -98,6 +99,7 @@ bool Sema::CanUseDecl(NamedDecl *D, bool TreatUnavailableAsInvalid) {
     // See if this is an aligned allocation/deallocation function that is
     // unavailable.
     if (TreatUnavailableAsInvalid &&
+        LLVM_UNLIKELY(getLangOpts().AlignedAllocationUnavailable) &&
         isUnavailableAlignedAllocationFunction(*FD))
       return false;
   }
@@ -228,6 +230,42 @@ void Sema::MaybeSuggestAddingStaticToDecl(const FunctionDecl *Cur) {
   }
 }
 
+static LLVM_ATTRIBUTE_NOINLINE void
+emitSuppressedDiagnosticsOnUse(Sema &S, FunctionDecl *FD) {
+  auto Pos = S.SuppressedDiagnostics.find(FD->getCanonicalDecl());
+  if (Pos != S.SuppressedDiagnostics.end() && !Pos->second.empty()) {
+    for (const auto &[DiagLoc, PD] : Pos->second) {
+      DiagnosticBuilder Builder(
+          S.Diags.Report(DiagLoc, PD.getDiagID()));
+      PD.Emit(Builder);
+    }
+    // Clear out the list of suppressed diagnostics, so that we don't emit
+    // them again for this specialization. However, we don't obsolete this
+    // entry from the table, because we want to avoid ever emitting these
+    // diagnostics again.
+    Pos->second.clear();
+    --S.NumPendingSuppressedDiagnostics;
+  }
+}
+
+static LLVM_ATTRIBUTE_NOINLINE bool
+checkTrailingRequiresClauseOnUse(Sema &S, FunctionDecl *FD,
+                                 SourceLocation Loc) {
+  ConstraintSatisfaction Satisfaction;
+  if (S.CheckFunctionConstraints(FD, Satisfaction, Loc,
+                                 /*ForOverloadResolution*/ true))
+    // A diagnostic will have already been generated (non-constant
+    // constraint expression, for example)
+    return true;
+  if (!Satisfaction.IsSatisfied) {
+    S.Diag(Loc, diag::err_reference_to_function_with_unsatisfied_constraints)
+        << FD;
+    S.DiagnoseUnsatisfiedConstraint(Satisfaction);
+    return true;
+  }
+  return false;
+}
+
 bool Sema::DiagnoseUseOfDecl(NamedDecl *D, ArrayRef<SourceLocation> Locs,
                              const ObjCInterfaceDecl *UnknownObjCClass,
                              bool ObjCPropertyAccess,
@@ -235,32 +273,25 @@ bool Sema::DiagnoseUseOfDecl(NamedDecl *D, ArrayRef<SourceLocation> Locs,
                              ObjCInterfaceDecl *ClassReceiver,
                              bool SkipTrailingRequiresClause) {
   SourceLocation Loc = Locs.front();
-  if (getLangOpts().CPlusPlus && isa<FunctionDecl>(D)) {
+  FunctionDecl *FD = dyn_cast<FunctionDecl>(D);
+  if (FD && getLangOpts().CPlusPlus) {
     // If there were any diagnostics suppressed by template argument deduction,
     // emit them now.
-    auto Pos = SuppressedDiagnostics.find(D->getCanonicalDecl());
-    if (Pos != SuppressedDiagnostics.end()) {
-      for (const auto &[DiagLoc, PD] : Pos->second) {
-        DiagnosticBuilder Builder(Diags.Report(DiagLoc, PD.getDiagID()));
-        PD.Emit(Builder);
-      }
-      // Clear out the list of suppressed diagnostics, so that we don't emit
-      // them again for this specialization. However, we don't obsolete this
-      // entry from the table, because we want to avoid ever emitting these
-      // diagnostics again.
-      Pos->second.clear();
-    }
+    if (LLVM_UNLIKELY(NumPendingSuppressedDiagnostics != 0))
+      emitSuppressedDiagnosticsOnUse(*this, FD);
 
     // C++ [basic.start.main]p3:
     //   The function 'main' shall not be used within a program.
-    if (cast<FunctionDecl>(D)->isMain())
+    if (LLVM_UNLIKELY(FD->isMain()))
       Diag(Loc, diag::ext_main_used);
 
-    diagnoseUnavailableAlignedAllocation(*cast<FunctionDecl>(D), Loc);
+    if (LLVM_UNLIKELY(getLangOpts().AlignedAllocationUnavailable))
+      diagnoseUnavailableAlignedAllocation(*FD, Loc);
   }
 
   // See if this is an auto-typed variable whose initializer we are parsing.
-  if (ParsingInitForAutoVars.count(D)) {
+  if (LLVM_UNLIKELY(!ParsingInitForAutoVars.empty()) &&
+      ParsingInitForAutoVars.count(D)) {
     if (isa<BindingDecl>(D)) {
       Diag(Loc, diag::err_binding_cannot_appear_in_own_initializer)
         << D->getDeclName();
@@ -272,9 +303,9 @@ bool Sema::DiagnoseUseOfDecl(NamedDecl *D, ArrayRef<SourceLocation> Locs,
     return true;
   }
 
-  if (FunctionDecl *FD = dyn_cast<FunctionDecl>(D)) {
+  if (FD) {
     // See if this is a deleted function.
-    if (FD->isDeleted()) {
+    if (LLVM_UNLIKELY(FD->isDeleted())) {
       auto *Ctor = dyn_cast<CXXConstructorDecl>(FD);
       if (Ctor && Ctor->isInheritingConstructor())
         Diag(Loc, diag::err_deleted_inherited_ctor_use)
@@ -297,20 +328,10 @@ bool Sema::DiagnoseUseOfDecl(NamedDecl *D, ArrayRef<SourceLocation> Locs,
     // See if this is a function with constraints that need to be satisfied.
     // Check this before deducing the return type, as it might instantiate the
     // definition.
-    if (!SkipTrailingRequiresClause && FD->getTrailingRequiresClause()) {
-      ConstraintSatisfaction Satisfaction;
-      if (CheckFunctionConstraints(FD, Satisfaction, Loc,
-                                   /*ForOverloadResolution*/ true))
-        // A diagnostic will have already been generated (non-constant
-        // constraint expression, for example)
+    if (!SkipTrailingRequiresClause &&
+        LLVM_UNLIKELY(static_cast<bool>(FD->getTrailingRequiresClause()))) {
+      if (checkTrailingRequiresClauseOnUse(*this, FD, Loc))
         return true;
-      if (!Satisfaction.IsSatisfied) {
-        Diag(Loc,
-             diag::err_reference_to_function_with_unsatisfied_constraints)
-            << D;
-        DiagnoseUnsatisfiedConstraint(Satisfaction);
-        return true;
-      }
     }
 
     // If the function has a deduced return type, and we can't deduce it,
@@ -319,79 +340,81 @@ bool Sema::DiagnoseUseOfDecl(NamedDecl *D, ArrayRef<SourceLocation> Locs,
         DeduceReturnType(FD, Loc))
       return true;
 
-    if (getLangOpts().CUDA && !CUDA().CheckCall(Loc, FD))
+    if (LLVM_UNLIKELY(getLangOpts().CUDA) && !CUDA().CheckCall(Loc, FD))
       return true;
 
+    if (auto *MD = dyn_cast<CXXMethodDecl>(FD)) {
+      // Lambdas are only default-constructible or assignable in C++2a onwards.
+      if (LLVM_UNLIKELY(MD->getParent()->isLambda()) &&
+          ((isa<CXXConstructorDecl>(MD) &&
+            cast<CXXConstructorDecl>(MD)->isDefaultConstructor()) ||
+           MD->isCopyAssignmentOperator() || MD->isMoveAssignmentOperator())) {
+        Diag(Loc, diag::warn_cxx17_compat_lambda_def_ctor_assign)
+          << !isa<CXXConstructorDecl>(MD);
+      }
+    }
+  } else if (auto *Concept = dyn_cast<ConceptDecl>(D);
+             Concept && CheckConceptUseInDefinition(Concept, Loc)) {
+    return true;
   }
 
-  if (auto *Concept = dyn_cast<ConceptDecl>(D);
-      Concept && CheckConceptUseInDefinition(Concept, Loc))
+  const NamedDecl *DiagnoseIfTarget = D;
+  if (LLVM_UNLIKELY(getLangOpts().ObjC)) {
+    if (const auto *MD = dyn_cast<ObjCMethodDecl>(D))
+      if (const ObjCPropertyDecl *ObjCPDecl = MD->findPropertyDecl())
+        DiagnoseIfTarget = ObjCPDecl;
+  }
+  if (DiagnoseIfTarget->hasAttrs() &&
+      diagnoseArgIndependentDiagnoseIfAttrs(DiagnoseIfTarget, Loc))
     return true;
 
-  if (auto *MD = dyn_cast<CXXMethodDecl>(D)) {
-    // Lambdas are only default-constructible or assignable in C++2a onwards.
-    if (MD->getParent()->isLambda() &&
-        ((isa<CXXConstructorDecl>(MD) &&
-          cast<CXXConstructorDecl>(MD)->isDefaultConstructor()) ||
-         MD->isCopyAssignmentOperator() || MD->isMoveAssignmentOperator())) {
-      Diag(Loc, diag::warn_cxx17_compat_lambda_def_ctor_assign)
-        << !isa<CXXConstructorDecl>(MD);
+  if (LLVM_UNLIKELY(LangOpts.OpenMP)) {
+    // [OpenMP 4.0], 2.15 declare reduction Directive, Restrictions
+    // Only the variables omp_in and omp_out are allowed in the combiner.
+    // Only the variables omp_priv and omp_orig are allowed in the
+    // initializer-clause.
+    auto *DRD = dyn_cast<OMPDeclareReductionDecl>(CurContext);
+    if (DRD && !CurContext->containsDecl(D) && isa<VarDecl>(D)) {
+      Diag(Loc, diag::err_omp_wrong_var_in_declare_reduction)
+          << getCurFunction()->HasOMPDeclareReductionCombiner;
+      Diag(D->getLocation(), diag::note_entity_declared_at) << D;
+      return true;
+    }
+
+    // [OpenMP 5.0], 2.19.7.3. declare mapper Directive, Restrictions
+    //  List-items in map clauses on this construct may only refer to the
+    //  declared variable var and entities that could be referenced by a
+    //  procedure defined at the same location.
+    // [OpenMP 5.2] Also allow iterator declared variables.
+    if (isa<VarDecl>(D) &&
+        !OpenMP().isOpenMPDeclareMapperVarDeclAllowed(cast<VarDecl>(D))) {
+      Diag(Loc, diag::err_omp_declare_mapper_wrong_var)
+          << OpenMP().getOpenMPDeclareMapperVarName();
+      Diag(D->getLocation(), diag::note_entity_declared_at) << D;
+      return true;
     }
   }
 
-  auto getReferencedObjCProp = [](const NamedDecl *D) ->
-                                      const ObjCPropertyDecl * {
-    if (const auto *MD = dyn_cast<ObjCMethodDecl>(D))
-      return MD->findPropertyDecl();
-    return nullptr;
-  };
-  if (const ObjCPropertyDecl *ObjCPDecl = getReferencedObjCProp(D)) {
-    if (diagnoseArgIndependentDiagnoseIfAttrs(ObjCPDecl, Loc))
-      return true;
-  } else if (diagnoseArgIndependentDiagnoseIfAttrs(D, Loc)) {
-      return true;
-  }
-
-  // [OpenMP 4.0], 2.15 declare reduction Directive, Restrictions
-  // Only the variables omp_in and omp_out are allowed in the combiner.
-  // Only the variables omp_priv and omp_orig are allowed in the
-  // initializer-clause.
-  auto *DRD = dyn_cast<OMPDeclareReductionDecl>(CurContext);
-  if (LangOpts.OpenMP && DRD && !CurContext->containsDecl(D) &&
-      isa<VarDecl>(D)) {
-    Diag(Loc, diag::err_omp_wrong_var_in_declare_reduction)
-        << getCurFunction()->HasOMPDeclareReductionCombiner;
-    Diag(D->getLocation(), diag::note_entity_declared_at) << D;
-    return true;
-  }
-
-  // [OpenMP 5.0], 2.19.7.3. declare mapper Directive, Restrictions
-  //  List-items in map clauses on this construct may only refer to the declared
-  //  variable var and entities that could be referenced by a procedure defined
-  //  at the same location.
-  // [OpenMP 5.2] Also allow iterator declared variables.
-  if (LangOpts.OpenMP && isa<VarDecl>(D) &&
-      !OpenMP().isOpenMPDeclareMapperVarDeclAllowed(cast<VarDecl>(D))) {
-    Diag(Loc, diag::err_omp_declare_mapper_wrong_var)
-        << OpenMP().getOpenMPDeclareMapperVarName();
-    Diag(D->getLocation(), diag::note_entity_declared_at) << D;
-    return true;
-  }
-
-  if (const auto *EmptyD = dyn_cast<UnresolvedUsingIfExistsDecl>(D)) {
+  if (LLVM_UNLIKELY(isa<UnresolvedUsingIfExistsDecl>(D))) {
+    const auto *EmptyD = cast<UnresolvedUsingIfExistsDecl>(D);
     Diag(Loc, diag::err_use_of_empty_using_if_exists);
     Diag(EmptyD->getLocation(), diag::note_empty_using_if_exists_here);
     return true;
   }
 
-  DiagnoseAvailabilityOfDecl(D, Locs, UnknownObjCClass, ObjCPropertyAccess,
-                             AvoidPartialAvailabilityChecks, ClassReceiver);
+  bool HasAttrs = D->hasAttrs();
+  if (HasAttrs ||
+      isa<FunctionTemplateDecl, TypedefNameDecl, ObjCInterfaceDecl,
+          EnumConstantDecl, ObjCMethodDecl>(D))
+    DiagnoseAvailabilityOfDecl(D, Locs, UnknownObjCClass, ObjCPropertyAccess,
+                               AvoidPartialAvailabilityChecks, ClassReceiver);
 
-  DiagnoseUnusedOfDecl(*this, D, Loc);
+  if (HasAttrs)
+    DiagnoseUnusedOfDecl(*this, D, Loc);
 
   diagnoseUseOfInternalDeclInInlineFunction(*this, D, Loc);
 
-  if (D->hasAttr<AvailableOnlyInDefaultEvalMethodAttr>()) {
+  if (HasAttrs && D->hasAttr<AvailableOnlyInDefaultEvalMethodAttr>()) {
     if (getLangOpts().getFPEvalMethod() !=
             LangOptions::FPEvalMethodKind::FEM_UnsetOnCommandLine &&
         PP.getLastFPEvalPragmaLocation().isValid() &&
@@ -401,8 +424,9 @@ bool Sema::DiagnoseUseOfDecl(NamedDecl *D, ArrayRef<SourceLocation> Locs,
           << D->getName();
   }
 
-  if (auto *VD = dyn_cast<ValueDecl>(D))
-    checkTypeSupport(VD->getType(), Loc, VD);
+  if (LLVM_UNLIKELY(NeedsCheckTypeSupport))
+    if (auto *VD = dyn_cast<ValueDecl>(D))
+      checkTypeSupportImpl(VD->getType(), Loc, VD);
 
   if (LangOpts.SYCLIsDevice ||
       (LangOpts.OpenMP && LangOpts.OpenMPIsTargetDevice)) {

@@ -366,6 +366,17 @@ Sema::Sema(Preprocessor &pp, ASTContext &ctxt, ASTConsumer &consumer,
 
   CurFPFeatures.setFPEvalMethod(PP.getCurrentFPEvalMethod());
   DefaultFPFeatures = CurFPFeatures;
+
+  const TargetInfo &TI = Context.getTargetInfo();
+  const TargetInfo *AuxTI = Context.getAuxTargetInfo();
+  NeedsCheckTypeSupport =
+      LangOpts.SYCLIsDevice ||
+      (LangOpts.OpenMP && LangOpts.OpenMPIsTargetDevice) ||
+      LangOpts.CUDAIsDevice || !TI.hasLongDoubleType() || !TI.hasFPReturn() ||
+      TI.hasRISCVVTypes() || TI.hasAMDGPUTypes() || TI.hasAArch64ACLETypes() ||
+      (AuxTI && AuxTI->hasAArch64ACLETypes()) ||
+      LangOpts.VScaleMin != LangOpts.VScaleStreamingMin ||
+      LangOpts.VScaleMax != LangOpts.VScaleStreamingMax;
 }
 
 // Anchor Sema's type info to this TU.
@@ -2310,7 +2321,7 @@ Sema::targetDiag(SourceLocation Loc, unsigned DiagID, const FunctionDecl *FD) {
                                FD, *this);
 }
 
-void Sema::checkTypeSupport(QualType Ty, SourceLocation Loc, ValueDecl *D) {
+void Sema::checkTypeSupportImpl(QualType Ty, SourceLocation Loc, ValueDecl *D) {
   if (isUnevaluatedContext() || Ty.isNull())
     return;
 

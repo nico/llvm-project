@@ -5041,7 +5041,7 @@ void Sema::checkCall(NamedDecl *FDecl, const FunctionProtoType *Proto,
           << (int)CallingConventionIgnoredReason::ForThisTarget;
   }
 
-  if (FD)
+  if (FD && FD->hasAttrs())
     diagnoseArgDependentDiagnoseIfAttrs(FD, ThisArg, Args, Loc);
 }
 

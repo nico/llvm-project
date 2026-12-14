@@ -4175,8 +4175,10 @@ TemplateDeductionResult Sema::FinishTemplateArgumentDeduction(
   if (Info.diag_begin() != Info.diag_end()) {
     auto [Pos, Inserted] =
         SuppressedDiagnostics.try_emplace(Specialization->getCanonicalDecl());
-    if (Inserted)
+    if (Inserted) {
       Pos->second.append(Info.diag_begin(), Info.diag_end());
+      ++NumPendingSuppressedDiagnostics;
+    }
   }
 
   return TemplateDeductionResult::Success;

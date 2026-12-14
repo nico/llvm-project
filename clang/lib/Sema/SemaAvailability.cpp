@@ -1122,6 +1122,10 @@ void Sema::DiagnoseAvailabilityOfDecl(NamedDecl *D,
                                       bool ObjCPropertyAccess,
                                       bool AvoidPartialAvailabilityChecks,
                                       ObjCInterfaceDecl *ClassReceiver) {
+  if (!D->hasAttrs() &&
+      !isa<FunctionTemplateDecl, TypedefNameDecl, ObjCInterfaceDecl,
+           EnumConstantDecl, ObjCMethodDecl>(D))
+    return;
 
   std::string Message;
   AvailabilityResult Result;

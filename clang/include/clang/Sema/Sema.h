@@ -1184,7 +1184,12 @@ public:
 
   /// Check if the type is allowed to be used for the current target.
   void checkTypeSupport(QualType Ty, SourceLocation Loc,
-                        ValueDecl *D = nullptr);
+                        ValueDecl *D = nullptr) {
+    if (LLVM_UNLIKELY(NeedsCheckTypeSupport))
+      checkTypeSupportImpl(Ty, Loc, D);
+  }
+  void checkTypeSupportImpl(QualType Ty, SourceLocation Loc,
+                            ValueDecl *D = nullptr);
 
   /// ImpCastExprToType - If Expr is not of type 'Type', insert an implicit
   /// cast.  If there is already an implicit cast, merge into the existing one.
@@ -8665,6 +8670,9 @@ public:
   /// have been declared.
   bool GlobalNewDeleteDeclared;
 
+  /// Whether target or language options require per-use checkTypeSupport().
+  bool NeedsCheckTypeSupport = false;
+
   /// Delete-expressions to be analyzed at the end of translation unit
   ///
   /// This list contains class members, and locations of delete-expressions
@@ -12874,6 +12882,7 @@ public:
   typedef llvm::DenseMap<Decl *, SmallVector<PartialDiagnosticAt, 1>>
       SuppressedDiagnosticsMap;
   SuppressedDiagnosticsMap SuppressedDiagnostics;
+  unsigned NumPendingSuppressedDiagnostics = 0;
 
   /// Compare types for equality with respect to possibly compatible
   /// function types (noreturn adjustment, implicit calling conventions). If any
