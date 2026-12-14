@@ -2286,7 +2286,13 @@ public:
   }
 
   // Retrieve the nearest context that is not a transparent context.
-  DeclContext *getNonTransparentContext();
+  DeclContext *getNonTransparentContext() {
+    Decl::Kind K = getDeclKind();
+    if (LLVM_LIKELY(K != Decl::Enum && K != Decl::LinkageSpec &&
+                    K != Decl::Export && K != Decl::HLSLBuffer))
+      return this;
+    return getNonTransparentContextSlow();
+  }
   const DeclContext *getNonTransparentContext() const {
     return const_cast<DeclContext *>(this)->getNonTransparentContext();
   }
@@ -2297,7 +2303,12 @@ public:
   /// a different set of declarations. This routine returns the
   /// "primary" DeclContext structure, which will contain the
   /// information needed to perform name lookup into this context.
-  DeclContext *getPrimaryContext();
+  DeclContext *getPrimaryContext() {
+    Decl::Kind K = getDeclKind();
+    if (K >= Decl::firstFunction && K <= Decl::lastFunction)
+      return this;
+    return getPrimaryContextSlow();
+  }
   const DeclContext *getPrimaryContext() const {
     return const_cast<DeclContext*>(this)->getPrimaryContext();
   }
@@ -2305,10 +2316,23 @@ public:
   /// getRedeclContext - Retrieve the context in which an entity conflicts with
   /// other entities of the same name, or where it is a redeclaration if the
   /// two entities are compatible. This skips through transparent contexts.
-  DeclContext *getRedeclContext();
+  DeclContext *getRedeclContext() {
+    Decl::Kind K = getDeclKind();
+    if (LLVM_LIKELY(K != Decl::Enum && K != Decl::LinkageSpec &&
+                    K != Decl::Export && K != Decl::HLSLBuffer))
+      return this;
+    return getRedeclContextSlow();
+  }
   const DeclContext *getRedeclContext() const {
     return const_cast<DeclContext *>(this)->getRedeclContext();
   }
+
+private:
+  DeclContext *getNonTransparentContextSlow();
+  DeclContext *getPrimaryContextSlow();
+  DeclContext *getRedeclContextSlow();
+
+public:
 
   /// Retrieve the nearest enclosing namespace context.
   DeclContext *getEnclosingNamespaceContext();

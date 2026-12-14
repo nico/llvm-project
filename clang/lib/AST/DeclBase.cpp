@@ -1507,7 +1507,7 @@ bool DeclContext::LexicallyEncloses(const DeclContext *DC) const {
   return false;
 }
 
-DeclContext *DeclContext::getNonTransparentContext() {
+DeclContext *DeclContext::getNonTransparentContextSlow() {
   DeclContext *DC = this;
   while (DC->isTransparentContext()) {
     DC = DC->getParent();
@@ -1516,8 +1516,16 @@ DeclContext *DeclContext::getNonTransparentContext() {
   return DC;
 }
 
-DeclContext *DeclContext::getPrimaryContext() {
-  switch (getDeclKind()) {
+DeclContext *DeclContext::getPrimaryContextSlow() {
+  Decl::Kind K = getDeclKind();
+  if (K == Decl::Namespace)
+    return static_cast<NamespaceDecl *>(this)->getFirstDecl();
+  if (K == Decl::CXXRecord || K == Decl::ClassTemplateSpecialization ||
+      K == Decl::ClassTemplatePartialSpecialization)
+    return cast<CXXRecordDecl>(this)->getDefinitionOrSelf();
+  if (K == Decl::TranslationUnit)
+    return static_cast<TranslationUnitDecl *>(this)->getFirstDecl();
+  switch (K) {
   case Decl::ExternCContext:
   case Decl::LinkageSpec:
   case Decl::Export:
@@ -1673,6 +1681,9 @@ DeclContext::LoadLexicalDeclsFromExternalStorage() const {
   FirstDecl = ExternalFirst;
   if (!LastDecl)
     LastDecl = ExternalLast;
+  if (auto *Record = dyn_cast<CXXRecordDecl>(this);
+      Record && Record->DefinitionData)
+    Record->DefinitionData->HasCachedFirstField = false;
   return true;
 }
 
@@ -1795,6 +1806,9 @@ void DeclContext::removeDecl(Decl *D) {
 
   // Mark that D is no longer in the decl chain.
   D->NextInContextAndBits.setPointer(nullptr);
+  if (auto *Record = dyn_cast<CXXRecordDecl>(this);
+      Record && Record->DefinitionData)
+    Record->DefinitionData->HasCachedFirstField = false;
 
   // Remove D from the lookup table if necessary.
   if (isa<NamedDecl>(D)) {
@@ -2088,7 +2102,7 @@ void DeclContext::localUncachedLookup(DeclarationName Name,
   }
 }
 
-DeclContext *DeclContext::getRedeclContext() {
+DeclContext *DeclContext::getRedeclContextSlow() {
   DeclContext *Ctx = this;
 
   // In C, a record type is the redeclaration context for its fields only. If

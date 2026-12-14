@@ -4085,7 +4085,16 @@ public:
   ///  whether or not the struct/union/class/enum type is defined.
   ///  This method returns NULL if there is no TagDecl that defines
   ///  the struct/union/class/enum.
-  TagDecl *getDefinition() const;
+  TagDecl *getDefinition() const {
+    if (LLVM_LIKELY(isCompleteDefinition() || isBeingDefined()))
+      return const_cast<TagDecl *>(this);
+    return getDefinitionSlow();
+  }
+
+private:
+  TagDecl *getDefinitionSlow() const;
+
+public:
 
   TagDecl *getDefinitionOrSelf() const {
     if (TagDecl *Def = getDefinition())

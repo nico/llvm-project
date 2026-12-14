@@ -112,7 +112,7 @@ CXXRecordDecl::DefinitionData::DefinitionData(CXXRecordDecl *D)
       IsAnyDestructorNoReturn(false), IsHLSLIntangible(false),
       IsHLSLBuiltinRecord(false), IsPFPType(false), IsLambda(false),
       IsParsingBaseSpecifiers(false), ComputedVisibleConversions(false),
-      HasODRHash(false), Definition(D) {}
+      HasODRHash(false), HasCachedFirstField(false), Definition(D) {}
 
 CXXBaseSpecifier *CXXRecordDecl::DefinitionData::getBasesSlowCase() const {
   return Bases.get(Definition->getASTContext().getExternalSource());
@@ -975,6 +975,7 @@ void CXXRecordDecl::addedMember(Decl *D) {
 
   // Handle non-static data members.
   if (const auto *Field = dyn_cast<FieldDecl>(D)) {
+    data().HasCachedFirstField = false;
     ASTContext &Context = getASTContext();
 
     // C++2a [class]p7:

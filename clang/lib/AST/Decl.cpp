@@ -5064,10 +5064,7 @@ void TagDecl::completeDefinition() {
     L->CompletedTagDefinition(this);
 }
 
-TagDecl *TagDecl::getDefinition() const {
-  if (isCompleteDefinition() || isBeingDefined())
-    return const_cast<TagDecl *>(this);
-
+TagDecl *TagDecl::getDefinitionSlow() const {
   if (const auto *CXXRD = dyn_cast<CXXRecordDecl>(this))
     return CXXRD->getDefinition();
 
@@ -5411,12 +5408,25 @@ bool RecordDecl::isOrContainsUnion() const {
 }
 
 RecordDecl::field_iterator RecordDecl::field_begin() const {
-  if (hasExternalLexicalStorage() && !hasLoadedFieldsFromExternalStorage())
+  if (LLVM_UNLIKELY(hasExternalLexicalStorage() &&
+                    !hasLoadedFieldsFromExternalStorage()))
     LoadFieldsFromExternalStorage();
   // This is necessary for correctness for C++ with modules.
   // FIXME: Come up with a test case that breaks without definition.
   if (RecordDecl *D = getDefinition(); D && D != this)
     return D->field_begin();
+  if (const auto *CXXRD = dyn_cast<CXXRecordDecl>(this)) {
+    if (const auto *DD = CXXRD->DefinitionData; DD && DD->Definition == this) {
+      if (DD->HasCachedFirstField)
+        return field_iterator(decl_iterator(DD->CachedFirstField));
+      if (isCompleteDefinition()) {
+        field_iterator It{decl_iterator(FirstDecl)};
+        DD->CachedFirstField = It != field_end() ? *It : nullptr;
+        DD->HasCachedFirstField = true;
+        return It;
+      }
+    }
+  }
   return field_iterator(decl_iterator(FirstDecl));
 }
 
@@ -5471,6 +5481,9 @@ void RecordDecl::reorderDecls(const SmallVectorImpl<Decl *> &Decls) {
   std::tie(FirstDecl, LastDecl) = DeclContext::BuildDeclChain(Decls, false);
   LastDecl->NextInContextAndBits.setPointer(nullptr);
   setIsRandomized(true);
+  if (auto *CXXRD = dyn_cast<CXXRecordDecl>(this);
+      CXXRD && CXXRD->DefinitionData)
+    CXXRD->DefinitionData->HasCachedFirstField = false;
 }
 
 void RecordDecl::LoadFieldsFromExternalStorage() const {
@@ -5501,6 +5514,9 @@ void RecordDecl::LoadFieldsFromExternalStorage() const {
   FirstDecl = ExternalFirst;
   if (!LastDecl)
     LastDecl = ExternalLast;
+  if (auto *CXXRD = dyn_cast<CXXRecordDecl>(this);
+      CXXRD && CXXRD->DefinitionData)
+    CXXRD->DefinitionData->HasCachedFirstField = false;
 }
 
 bool RecordDecl::mayInsertExtraPadding(bool EmitRemark) const {

@@ -267,6 +267,7 @@ class CXXRecordDecl : public RecordDecl {
   friend class DeclContext;
   friend class LambdaExpr;
   friend class ODRDiagsEmitter;
+  friend class RecordDecl;
 
   friend void FunctionDecl::setIsPureVirtual(bool);
   friend void TagDecl::startDefinition();
@@ -311,6 +312,9 @@ private:
     LLVM_PREFERRED_TYPE(bool)
     unsigned HasODRHash : 1;
 
+    LLVM_PREFERRED_TYPE(bool)
+    mutable unsigned HasCachedFirstField : 1;
+
     /// A hash of parts of the class to help in ODR checking.
     unsigned ODRHash = 0;
 
@@ -349,6 +353,10 @@ private:
     ///
     /// This is actually currently stored in reverse order.
     LazyDeclPtr FirstFriend;
+
+    /// Cached first FieldDecl in Definition's decl chain, populated lazily
+    /// once Definition is complete.
+    mutable Decl *CachedFirstField = nullptr;
 
     DefinitionData(CXXRecordDecl *D);
 
