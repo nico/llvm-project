@@ -229,6 +229,8 @@ private:
 
 struct BatchExtractAPIVisitor : ExtractAPIVisitor<BatchExtractAPIVisitor> {
   bool shouldDeclBeIncluded(const Decl *D) const {
+    if (!LCF)
+      return true;
     bool ShouldBeIncluded = true;
     // Check that we have the definition for redeclarable types.
     if (auto *TD = llvm::dyn_cast<TagDecl>(D))
@@ -238,22 +240,22 @@ struct BatchExtractAPIVisitor : ExtractAPIVisitor<BatchExtractAPIVisitor> {
     else if (auto *Protocol = llvm::dyn_cast<ObjCProtocolDecl>(D))
       ShouldBeIncluded = Protocol->isThisDeclarationADefinition();
 
-    ShouldBeIncluded = ShouldBeIncluded && LCF(D->getLocation());
+    ShouldBeIncluded = ShouldBeIncluded && (*LCF)(D->getLocation());
     return ShouldBeIncluded;
   }
 
-  BatchExtractAPIVisitor(LocationFileChecker &LCF, ASTContext &Context,
+  BatchExtractAPIVisitor(LocationFileChecker *LCF, ASTContext &Context,
                          APISet &API)
       : ExtractAPIVisitor<BatchExtractAPIVisitor>(Context, API), LCF(LCF) {}
 
 private:
-  LocationFileChecker &LCF;
+  LocationFileChecker *LCF;
 };
 
 class WrappingExtractAPIConsumer : public ASTConsumer {
 public:
   WrappingExtractAPIConsumer(ASTContext &Context, APISet &API)
-      : Visitor(Context, API) {}
+      : Visitor(nullptr, Context, API) {}
 
   void HandleTranslationUnit(ASTContext &Context) override {
     // Use ExtractAPIVisitor to traverse symbol declarations in the context.
@@ -261,14 +263,14 @@ public:
   }
 
 private:
-  ExtractAPIVisitor<> Visitor;
+  BatchExtractAPIVisitor Visitor;
 };
 
 class ExtractAPIConsumer : public ASTConsumer {
 public:
   ExtractAPIConsumer(ASTContext &Context,
                      std::unique_ptr<LocationFileChecker> LCF, APISet &API)
-      : Visitor(*LCF, Context, API), LCF(std::move(LCF)) {}
+      : Visitor(LCF.get(), Context, API), LCF(std::move(LCF)) {}
 
   void HandleTranslationUnit(ASTContext &Context) override {
     // Use ExtractAPIVisitor to traverse symbol declarations in the context.
