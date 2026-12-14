@@ -52,11 +52,97 @@ static ErrorErrorCategory &getErrorErrorCat() {
 
 void ErrorInfoBase::anchor() {}
 char ErrorInfoBase::ID = 0;
+
+std::string ErrorInfoBase::message() const {
+  std::string Msg;
+  raw_string_ostream OS(Msg);
+  log(OS);
+  return Msg;
+}
+
 char ErrorList::ID = 0;
+
+void ErrorList::log(raw_ostream &OS) const {
+  OS << "Multiple errors:\n";
+  for (const auto &ErrPayload : Payloads) {
+    ErrPayload->log(OS);
+    OS << "\n";
+  }
+}
+
+ErrorList::ErrorList(std::unique_ptr<ErrorInfoBase> Payload1,
+                     std::unique_ptr<ErrorInfoBase> Payload2) {
+  assert(!Payload1->isA<ErrorList>() && !Payload2->isA<ErrorList>() &&
+         "ErrorList constructor payloads should be singleton errors");
+  Payloads.push_back(std::move(Payload1));
+  Payloads.push_back(std::move(Payload2));
+}
+
+Error ErrorList::join(Error E1, Error E2) {
+  if (!E1)
+    return E2;
+  if (!E2)
+    return E1;
+  if (E1.isA<ErrorList>()) {
+    auto &E1List = static_cast<ErrorList &>(*E1.getPtr());
+    if (E2.isA<ErrorList>()) {
+      auto E2Payload = E2.takePayload();
+      auto &E2List = static_cast<ErrorList &>(*E2Payload);
+      for (auto &Payload : E2List.Payloads)
+        E1List.Payloads.push_back(std::move(Payload));
+    } else {
+      E1List.Payloads.push_back(E2.takePayload());
+    }
+
+    return E1;
+  }
+  if (E2.isA<ErrorList>()) {
+    auto &E2List = static_cast<ErrorList &>(*E2.getPtr());
+    E2List.Payloads.insert(E2List.Payloads.begin(), E1.takePayload());
+    return E2;
+  }
+  return Error(std::unique_ptr<ErrorList>(
+      new ErrorList(E1.takePayload(), E2.takePayload())));
+}
+
 void ECError::anchor() {}
 char ECError::ID = 0;
 char StringError::ID = 0;
 char FileError::ID = 0;
+
+void FileError::log(raw_ostream &OS) const {
+  assert(Err && "Trying to log after takeError().");
+  OS << "'" << FileName << "': ";
+  if (Line)
+    OS << "line " << *Line << ": ";
+  Err->log(OS);
+}
+
+std::string FileError::messageWithoutFileInfo() const {
+  std::string Msg;
+  raw_string_ostream OS(Msg);
+  Err->log(OS);
+  return Msg;
+}
+
+FileError::FileError(const Twine &F, std::optional<size_t> LineNum,
+                     std::unique_ptr<ErrorInfoBase> E) {
+  assert(E && "Cannot create FileError from Error success value.");
+  FileName = F.str();
+  Err = std::move(E);
+  Line = std::move(LineNum);
+}
+
+Error FileError::build(const Twine &F, std::optional<size_t> Line, Error E) {
+  std::unique_ptr<ErrorInfoBase> Payload;
+  handleAllErrors(std::move(E),
+                  [&](std::unique_ptr<ErrorInfoBase> EIB) -> Error {
+                    Payload = std::move(EIB);
+                    return Error::success();
+                  });
+  return Error(
+      std::unique_ptr<FileError>(new FileError(F, Line, std::move(Payload))));
+}
 
 void llvm::logAllUnhandledErrors(Error E, raw_ostream &OS, Twine ErrorBanner) {
   if (!E)
@@ -129,6 +215,19 @@ void Error::fatalUncheckedError() const {
   }else
     dbgs() << "Error value was Success. (Note: Success values must still be "
               "checked prior to being destroyed).\n";
+  abort();
+}
+
+void detail::fatalUncheckedExpected(const ErrorInfoBase *Payload) {
+  dbgs() << "Expected<T> must be checked before access or destruction.\n";
+  if (Payload) {
+    dbgs() << "Unchecked Expected<T> contained error:\n";
+    Payload->log(dbgs());
+  } else {
+    dbgs() << "Expected<T> value was in success state. (Note: Expected<T> "
+              "values in success mode must still be checked prior to being "
+              "destroyed).\n";
+  }
   abort();
 }
 #endif

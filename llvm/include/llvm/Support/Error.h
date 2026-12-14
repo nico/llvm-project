@@ -49,12 +49,7 @@ public:
   virtual void log(raw_ostream &OS) const = 0;
 
   /// Return the error message as a string.
-  virtual std::string message() const {
-    std::string Msg;
-    raw_string_ostream OS(Msg);
-    log(OS);
-    return Msg;
-  }
+  virtual std::string message() const;
 
   /// Convert this error to a std::error_code.
   ///
@@ -175,6 +170,10 @@ class [[nodiscard]] Error {
 
   // wrap needs to be able to steal the payload.
   friend LLVMErrorRef wrap(Error);
+
+  // consumeError destroys the payload directly without going through
+  // handleAllErrors/ErrorList::join.
+  friend void consumeError(Error);
 
 protected:
   /// Create a success value. Prefer using 'Error::success()' for readability
@@ -380,13 +379,7 @@ class LLVM_ABI ErrorList final : public ErrorInfo<ErrorList> {
   friend Error joinErrors(Error, Error);
 
 public:
-  void log(raw_ostream &OS) const override {
-    OS << "Multiple errors:\n";
-    for (const auto &ErrPayload : Payloads) {
-      ErrPayload->log(OS);
-      OS << "\n";
-    }
-  }
+  void log(raw_ostream &OS) const override;
 
   std::error_code convertToErrorCode() const override;
 
@@ -395,43 +388,13 @@ public:
 
 private:
   ErrorList(std::unique_ptr<ErrorInfoBase> Payload1,
-            std::unique_ptr<ErrorInfoBase> Payload2) {
-    assert(!Payload1->isA<ErrorList>() && !Payload2->isA<ErrorList>() &&
-           "ErrorList constructor payloads should be singleton errors");
-    Payloads.push_back(std::move(Payload1));
-    Payloads.push_back(std::move(Payload2));
-  }
+            std::unique_ptr<ErrorInfoBase> Payload2);
 
   // Explicitly non-copyable.
   ErrorList(ErrorList const &) = delete;
   ErrorList &operator=(ErrorList const &) = delete;
 
-  static Error join(Error E1, Error E2) {
-    if (!E1)
-      return E2;
-    if (!E2)
-      return E1;
-    if (E1.isA<ErrorList>()) {
-      auto &E1List = static_cast<ErrorList &>(*E1.getPtr());
-      if (E2.isA<ErrorList>()) {
-        auto E2Payload = E2.takePayload();
-        auto &E2List = static_cast<ErrorList &>(*E2Payload);
-        for (auto &Payload : E2List.Payloads)
-          E1List.Payloads.push_back(std::move(Payload));
-      } else {
-        E1List.Payloads.push_back(E2.takePayload());
-      }
-
-      return E1;
-    }
-    if (E2.isA<ErrorList>()) {
-      auto &E2List = static_cast<ErrorList &>(*E2.getPtr());
-      E2List.Payloads.insert(E2List.Payloads.begin(), E1.takePayload());
-      return E2;
-    }
-    return Error(std::unique_ptr<ErrorList>(
-        new ErrorList(E1.takePayload(), E2.takePayload())));
-  }
+  static Error join(Error E1, Error E2);
 
   std::vector<std::unique_ptr<ErrorInfoBase>> Payloads;
 };
@@ -481,6 +444,13 @@ inline Error joinErrors(Error E1, Error E2) {
 ///
 ///  For unit-testing a function returning an 'Expected<T>', see the
 ///  'EXPECT_THAT_EXPECTED' macros in llvm/Testing/Support/Error.h
+
+#if LLVM_ENABLE_ABI_BREAKING_CHECKS
+namespace detail {
+[[noreturn]] LLVM_ABI void
+fatalUncheckedExpected(const ErrorInfoBase *Payload);
+} // namespace detail
+#endif
 
 template <class T> class [[nodiscard]] Expected {
   template <class T1> friend class ExpectedAsOutParameter;
@@ -711,16 +681,8 @@ private:
 
 #if LLVM_ENABLE_ABI_BREAKING_CHECKS
   [[noreturn]] LLVM_ATTRIBUTE_NOINLINE void fatalUncheckedExpected() const {
-    dbgs() << "Expected<T> must be checked before access or destruction.\n";
-    if (HasError) {
-      dbgs() << "Unchecked Expected<T> contained error:\n";
-      (*getErrorStorage())->log(dbgs());
-    } else {
-      dbgs() << "Expected<T> value was in success state. (Note: Expected<T> "
-                "values in success mode must still be checked prior to being "
-                "destroyed).\n";
-    }
-    abort();
+    detail::fatalUncheckedExpected(HasError ? getErrorStorage()->get()
+                                            : nullptr);
   }
 #endif
 
@@ -1103,9 +1065,7 @@ LLVM_ABI std::string toStringWithoutConsuming(const Error &E);
 /// Uses of this method are potentially indicative of design problems: If it's
 /// legitimate to do nothing while processing an "error", the error-producer
 /// might be more clearly refactored to return an std::optional<T>.
-inline void consumeError(Error Err) {
-  handleAllErrors(std::move(Err), [](const ErrorInfoBase &) {});
-}
+inline void consumeError(Error Err) { (void)Err.takePayload(); }
 
 /// Convert an Expected to an std::optional without doing anything. This method
 /// should be used only where an error can be considered a reasonable and
@@ -1361,20 +1321,9 @@ class LLVM_ABI FileError final : public ErrorInfo<FileError> {
   friend Error createFileError(const Twine &, size_t, Error);
 
 public:
-  void log(raw_ostream &OS) const override {
-    assert(Err && "Trying to log after takeError().");
-    OS << "'" << FileName << "': ";
-    if (Line)
-      OS << "line " << *Line << ": ";
-    Err->log(OS);
-  }
+  void log(raw_ostream &OS) const override;
 
-  std::string messageWithoutFileInfo() const {
-    std::string Msg;
-    raw_string_ostream OS(Msg);
-    Err->log(OS);
-    return Msg;
-  }
+  std::string messageWithoutFileInfo() const;
 
   StringRef getFileName() const { return FileName; }
 
@@ -1387,23 +1336,9 @@ public:
 
 private:
   FileError(const Twine &F, std::optional<size_t> LineNum,
-            std::unique_ptr<ErrorInfoBase> E) {
-    assert(E && "Cannot create FileError from Error success value.");
-    FileName = F.str();
-    Err = std::move(E);
-    Line = std::move(LineNum);
-  }
+            std::unique_ptr<ErrorInfoBase> E);
 
-  static Error build(const Twine &F, std::optional<size_t> Line, Error E) {
-    std::unique_ptr<ErrorInfoBase> Payload;
-    handleAllErrors(std::move(E),
-                    [&](std::unique_ptr<ErrorInfoBase> EIB) -> Error {
-                      Payload = std::move(EIB);
-                      return Error::success();
-                    });
-    return Error(
-        std::unique_ptr<FileError>(new FileError(F, Line, std::move(Payload))));
-  }
+  static Error build(const Twine &F, std::optional<size_t> Line, Error E);
 
   std::string FileName;
   std::optional<size_t> Line;
