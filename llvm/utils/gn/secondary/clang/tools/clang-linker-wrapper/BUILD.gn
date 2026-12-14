@@ -24,7 +24,10 @@ executable("clang-linker-wrapper") {
     "//llvm/lib/Plugins",
     "//llvm/lib/Support",
     "//llvm/lib/Target",
-    "//llvm/lib/Target:TargetsToBuild",
+    "//llvm/lib/Target:AllTargetsAsmParsers",
+    "//llvm/lib/Target:AllTargetsCodeGens",
+    "//llvm/lib/Target:AllTargetsDescs",
+    "//llvm/lib/Target:AllTargetsInfos",
     "//llvm/lib/TargetParser",
     "//llvm/lib/Transforms/Utils",
   ]
