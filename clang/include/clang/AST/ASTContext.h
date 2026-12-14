@@ -233,10 +233,32 @@ struct QualTypeBoolInfo {
   template <typename T> static KeyTy getKey(const T &N) { return N.getKey(); }
 
   static unsigned getHashValue(const KeyTy &Key) {
-    return llvm::hash_combine(Key.first.getAsOpaquePtr(), Key.second);
+    return static_cast<unsigned>(llvm::densemap::detail::mix(
+        static_cast<uint64_t>(
+            reinterpret_cast<uintptr_t>(Key.first.getAsOpaquePtr())) ^
+        (static_cast<uint64_t>(Key.second) * 0x9e3779b97f4a7c15ULL)));
   }
 
   template <typename T> static bool isEqual(const KeyTy &Key, const T &N) {
+    return Key == N.getKey();
+  }
+};
+
+struct SubstTemplateTypeParmTypeInfo {
+  using KeyTy = SubstTemplateTypeParmType::UniquingKey;
+
+  static KeyTy getKey(const SubstTemplateTypeParmType &N) { return N.getKey(); }
+
+  static unsigned getHashValue(const KeyTy &Key) {
+    uint64_t H = llvm::densemap::detail::mix(static_cast<uint64_t>(
+        reinterpret_cast<uintptr_t>(Key.Replacement.getAsOpaquePtr())));
+    H ^= llvm::densemap::detail::mix(
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(Key.AssociatedDecl)) ^
+        (static_cast<uint64_t>(Key.Packed) << 32));
+    return static_cast<unsigned>(H ^ (H >> 32));
+  }
+
+  static bool isEqual(const KeyTy &Key, const SubstTemplateTypeParmType &N) {
     return Key == N.getKey();
   }
 };
@@ -290,7 +312,8 @@ class ASTContext : public RefCountedBase<ASTContext> {
 
   mutable llvm::UniquingSet<TemplateTypeParmType> TemplateTypeParmTypes;
   mutable llvm::UniquingSet<ObjCTypeParamType> ObjCTypeParamTypes;
-  mutable llvm::UniquingSet<SubstTemplateTypeParmType>
+  mutable llvm::UniquingSet<SubstTemplateTypeParmType,
+                            SubstTemplateTypeParmTypeInfo>
       SubstTemplateTypeParmTypes;
   mutable llvm::FoldingSet<SubstTemplateTypeParmPackType>
     SubstTemplateTypeParmPackTypes;

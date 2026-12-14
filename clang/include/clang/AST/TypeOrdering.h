@@ -37,8 +37,8 @@ namespace llvm {
 
   template<> struct DenseMapInfo<clang::QualType> {
     static unsigned getHashValue(clang::QualType Val) {
-      return (unsigned)((uintptr_t)Val.getAsOpaquePtr()) ^
-            ((unsigned)((uintptr_t)Val.getAsOpaquePtr() >> 9));
+      return llvm::DenseMapInfo<const void *>::getHashValue(
+          Val.getAsOpaquePtr());
     }
 
     static bool isEqual(clang::QualType LHS, clang::QualType RHS) {
@@ -48,8 +48,8 @@ namespace llvm {
 
   template<> struct DenseMapInfo<clang::CanQualType> {
     static unsigned getHashValue(clang::CanQualType Val) {
-      return (unsigned)((uintptr_t)Val.getAsOpaquePtr()) ^
-      ((unsigned)((uintptr_t)Val.getAsOpaquePtr() >> 9));
+      return llvm::DenseMapInfo<const void *>::getHashValue(
+          Val.getAsOpaquePtr());
     }
 
     static bool isEqual(clang::CanQualType LHS, clang::CanQualType RHS) {

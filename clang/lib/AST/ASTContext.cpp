@@ -6023,9 +6023,10 @@ QualType ASTContext::getSubstTemplateTypeParmType(QualType Replacement,
                                                   unsigned Index,
                                                   UnsignedOrNone PackIndex,
                                                   bool Final) const {
-  auto Key =
-      std::make_tuple(Replacement, AssociatedDecl, Index,
-                      PackIndex.toInternalRepresentation(), unsigned(Final));
+  SubstTemplateTypeParmType::UniquingKey Key{
+      Replacement, AssociatedDecl,
+      SubstTemplateTypeParmType::packKeyBits(
+          Index, PackIndex.toInternalRepresentation(), Final)};
   llvm::FoldingSetInsertToken Token;
   SubstTemplateTypeParmType *SubstParm =
       SubstTemplateTypeParmTypes.lookup(Key, Token);

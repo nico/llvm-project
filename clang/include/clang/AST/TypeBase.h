@@ -7497,10 +7497,27 @@ public:
   bool isSugared() const { return true; }
   QualType desugar() const { return getReplacementType(); }
 
-  std::tuple<QualType, Decl *, unsigned, unsigned, unsigned> getKey() const {
-    return {getReplacementType(), getAssociatedDecl(), getIndex(),
-            SubstTemplateTypeParmTypeBits.PackIndex,
-            SubstTemplateTypeParmTypeBits.Final};
+  struct UniquingKey {
+    QualType Replacement;
+    Decl *AssociatedDecl;
+    uint32_t Packed;
+
+    friend bool operator==(const UniquingKey &LHS, const UniquingKey &RHS) {
+      return LHS.Replacement == RHS.Replacement &&
+             LHS.AssociatedDecl == RHS.AssociatedDecl &&
+             LHS.Packed == RHS.Packed;
+    }
+  };
+
+  static uint32_t packKeyBits(unsigned Index, unsigned PackIndex, bool Final) {
+    assert(Index < (1u << 15) && PackIndex < (1u << 16));
+    return (PackIndex << 16) | (Index << 1) | unsigned(Final);
+  }
+
+  UniquingKey getKey() const {
+    return {getReplacementType(), getAssociatedDecl(),
+            packKeyBits(getIndex(), SubstTemplateTypeParmTypeBits.PackIndex,
+                        SubstTemplateTypeParmTypeBits.Final)};
   }
 
   static bool classof(const Type *T) {
