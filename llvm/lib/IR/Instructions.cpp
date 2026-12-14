@@ -4376,6 +4376,20 @@ void SwitchInstProfUpdateWrapper::init() {
   this->Weights = std::move(Weights);
 }
 
+SwitchInstProfUpdateWrapper::~SwitchInstProfUpdateWrapper() {
+  if (Changed && Weights.has_value()) {
+    if (Weights->size() >= 2) {
+      setBranchWeights(SI, Weights.value(), /*IsExpected=*/false);
+      return;
+    }
+    // In some cases while simplifying switch instructions, we end up with
+    // degenerate switch instructions (e.g., only contains the default case).
+    // We drop profile metadata in such cases rather than updating given it
+    // does not convey anything.
+    SI.setMetadata(LLVMContext::MD_prof, nullptr);
+  }
+}
+
 SwitchInst::CaseIt
 SwitchInstProfUpdateWrapper::removeCase(SwitchInst::CaseIt I) {
   if (Weights) {
