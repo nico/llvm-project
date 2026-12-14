@@ -22,11 +22,14 @@
 #include "clang/Basic/SourceManager.h"
 #include "clang/Basic/Specifiers.h"
 #include "clang/Basic/TokenKinds.h"
+#include "llvm/ADT/APInt.h"
+#include "llvm/ADT/APSInt.h"
 #include "llvm/ADT/IntrusiveRefCntPtr.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/Twine.h"
 #include "llvm/Support/ConvertUTF.h"
 #include "llvm/Support/CrashRecoveryContext.h"
 #include "llvm/Support/Error.h"
@@ -47,6 +50,28 @@
 #include <vector>
 
 using namespace clang;
+
+const StreamingDiagnostic &clang::operator<<(const StreamingDiagnostic &DB,
+                                             const llvm::Twine &S) {
+  DB.AddString(S.str());
+  return DB;
+}
+
+const StreamingDiagnostic &clang::operator<<(const StreamingDiagnostic &DB,
+                                             const llvm::APSInt &Int) {
+  DB.AddString(toString(Int, /*Radix=*/10, Int.isSigned(),
+                        /*formatAsCLiteral=*/false,
+                        /*UpperCase=*/true, /*InsertSeparators=*/true));
+  return DB;
+}
+
+const StreamingDiagnostic &clang::operator<<(const StreamingDiagnostic &DB,
+                                             const llvm::APInt &Int) {
+  DB.AddString(toString(Int, /*Radix=*/10, /*Signed=*/false,
+                        /*formatAsCLiteral=*/false,
+                        /*UpperCase=*/true, /*InsertSeparators=*/true));
+  return DB;
+}
 
 const StreamingDiagnostic &clang::operator<<(const StreamingDiagnostic &DB,
                                              DiagNullabilityKind nullability) {
@@ -1532,6 +1557,49 @@ bool ForwardingDiagnosticConsumer::IncludeInDiagnosticCounts() const {
   return Target.IncludeInDiagnosticCounts();
 }
 
+FixItHint FixItHint::CreateInsertion(SourceLocation InsertionLoc,
+                                     StringRef Code,
+                                     bool BeforePreviousInsertions) {
+  FixItHint Hint;
+  Hint.RemoveRange = CharSourceRange::getCharRange(InsertionLoc, InsertionLoc);
+  Hint.CodeToInsert = std::string(Code);
+  Hint.BeforePreviousInsertions = BeforePreviousInsertions;
+  return Hint;
+}
+
+FixItHint FixItHint::CreateInsertionFromRange(SourceLocation InsertionLoc,
+                                              CharSourceRange FromRange,
+                                              bool BeforePreviousInsertions) {
+  FixItHint Hint;
+  Hint.RemoveRange = CharSourceRange::getCharRange(InsertionLoc, InsertionLoc);
+  Hint.InsertFromRange = FromRange;
+  Hint.BeforePreviousInsertions = BeforePreviousInsertions;
+  return Hint;
+}
+
+FixItHint FixItHint::CreateRemoval(CharSourceRange RemoveRange) {
+  FixItHint Hint;
+  Hint.RemoveRange = RemoveRange;
+  return Hint;
+}
+
+FixItHint FixItHint::CreateReplacement(CharSourceRange RemoveRange,
+                                       StringRef Code) {
+  FixItHint Hint;
+  Hint.RemoveRange = RemoveRange;
+  Hint.CodeToInsert = std::string(Code);
+  return Hint;
+}
+
+DiagnosticStorage::DiagnosticStorage() = default;
+DiagnosticStorage::DiagnosticStorage(const DiagnosticStorage &) = default;
+DiagnosticStorage &
+DiagnosticStorage::operator=(const DiagnosticStorage &) = default;
+DiagnosticStorage::DiagnosticStorage(DiagnosticStorage &&) noexcept = default;
+DiagnosticStorage &
+DiagnosticStorage::operator=(DiagnosticStorage &&) noexcept = default;
+DiagnosticStorage::~DiagnosticStorage() = default;
+
 DiagStorageAllocator::DiagStorageAllocator() {
   for (unsigned I = 0; I != NumCached; ++I)
     FreeList[I] = Cached + I;
@@ -1544,6 +1612,54 @@ DiagStorageAllocator::~DiagStorageAllocator() {
   assert((NumFreeListEntries == NumCached ||
           llvm::CrashRecoveryContext::isRecoveringFromCrash()) &&
          "A partial is on the lam");
+}
+
+DiagnosticStorage *DiagStorageAllocator::Allocate() {
+  if (NumFreeListEntries == 0)
+    return new DiagnosticStorage;
+
+  DiagnosticStorage *Result = FreeList[--NumFreeListEntries];
+  Result->NumDiagArgs = 0;
+  Result->DiagRanges.clear();
+  Result->FixItHints.clear();
+  return Result;
+}
+
+void DiagStorageAllocator::Deallocate(DiagnosticStorage *S) {
+  if (S >= Cached && S <= Cached + NumCached) {
+    FreeList[NumFreeListEntries++] = S;
+    return;
+  }
+
+  delete S;
+}
+
+void StreamingDiagnostic::freeStorageSlow() {
+  if (!Allocator)
+    return;
+  Allocator->Deallocate(DiagStorage);
+  DiagStorage = nullptr;
+}
+
+void StreamingDiagnostic::AddString(StringRef V) const {
+  if (!DiagStorage)
+    DiagStorage = getStorage();
+
+  assert(DiagStorage->NumDiagArgs < DiagnosticStorage::MaxArguments &&
+         "Too many arguments to diagnostic!");
+  DiagStorage->DiagArgumentsKind[DiagStorage->NumDiagArgs] =
+      DiagnosticsEngine::ak_std_string;
+  DiagStorage->DiagArgumentsStr[DiagStorage->NumDiagArgs++] = std::string(V);
+}
+
+void StreamingDiagnostic::AddFixItHint(const FixItHint &Hint) const {
+  if (Hint.isNull())
+    return;
+
+  if (!DiagStorage)
+    DiagStorage = getStorage();
+
+  DiagStorage->FixItHints.push_back(Hint);
 }
 
 char DiagnosticError::ID;

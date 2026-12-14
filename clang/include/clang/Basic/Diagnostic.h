@@ -100,36 +100,18 @@ public:
   /// Create a code modification hint that inserts the given
   /// code string at a specific location.
   static FixItHint CreateInsertion(SourceLocation InsertionLoc, StringRef Code,
-                                   bool BeforePreviousInsertions = false) {
-    FixItHint Hint;
-    Hint.RemoveRange =
-        CharSourceRange::getCharRange(InsertionLoc, InsertionLoc);
-    Hint.CodeToInsert = std::string(Code);
-    Hint.BeforePreviousInsertions = BeforePreviousInsertions;
-    return Hint;
-  }
+                                   bool BeforePreviousInsertions = false);
 
   /// Create a code modification hint that inserts the given
   /// code from \p FromRange at a specific location.
   static FixItHint
   CreateInsertionFromRange(SourceLocation InsertionLoc,
                            CharSourceRange FromRange,
-                           bool BeforePreviousInsertions = false) {
-    FixItHint Hint;
-    Hint.RemoveRange =
-        CharSourceRange::getCharRange(InsertionLoc, InsertionLoc);
-    Hint.InsertFromRange = FromRange;
-    Hint.BeforePreviousInsertions = BeforePreviousInsertions;
-    return Hint;
-  }
+                           bool BeforePreviousInsertions = false);
 
   /// Create a code modification hint that removes the given
   /// source range.
-  static FixItHint CreateRemoval(CharSourceRange RemoveRange) {
-    FixItHint Hint;
-    Hint.RemoveRange = RemoveRange;
-    return Hint;
-  }
+  static FixItHint CreateRemoval(CharSourceRange RemoveRange);
   static FixItHint CreateRemoval(SourceRange RemoveRange) {
     return CreateRemoval(CharSourceRange::getTokenRange(RemoveRange));
   }
@@ -137,12 +119,7 @@ public:
   /// Create a code modification hint that replaces the given
   /// source range with the given code string.
   static FixItHint CreateReplacement(CharSourceRange RemoveRange,
-                                     StringRef Code) {
-    FixItHint Hint;
-    Hint.RemoveRange = RemoveRange;
-    Hint.CodeToInsert = std::string(Code);
-    return Hint;
-  }
+                                     StringRef Code);
 
   static FixItHint CreateReplacement(SourceRange RemoveRange, StringRef Code) {
     return CreateReplacement(CharSourceRange::getTokenRange(RemoveRange), Code);
@@ -184,7 +161,12 @@ struct DiagnosticStorage {
   /// modify at a particular position.
   SmallVector<FixItHint, 6> FixItHints;
 
-  DiagnosticStorage() = default;
+  DiagnosticStorage();
+  DiagnosticStorage(const DiagnosticStorage &);
+  DiagnosticStorage &operator=(const DiagnosticStorage &);
+  DiagnosticStorage(DiagnosticStorage &&) noexcept;
+  DiagnosticStorage &operator=(DiagnosticStorage &&) noexcept;
+  ~DiagnosticStorage();
 };
 
 /// An allocator for DiagnosticStorage objects, which uses a small cache to
@@ -200,26 +182,10 @@ public:
   ~DiagStorageAllocator();
 
   /// Allocate new storage.
-  DiagnosticStorage *Allocate() {
-    if (NumFreeListEntries == 0)
-      return new DiagnosticStorage;
-
-    DiagnosticStorage *Result = FreeList[--NumFreeListEntries];
-    Result->NumDiagArgs = 0;
-    Result->DiagRanges.clear();
-    Result->FixItHints.clear();
-    return Result;
-  }
+  DiagnosticStorage *Allocate();
 
   /// Free the given storage object.
-  void Deallocate(DiagnosticStorage *S) {
-    if (S >= Cached && S <= Cached + NumCached) {
-      FreeList[NumFreeListEntries++] = S;
-      return;
-    }
-
-    delete S;
-  }
+  void Deallocate(DiagnosticStorage *S);
 };
 
 /// Whether a source location is in a system header and/or a system macro.
@@ -1241,12 +1207,7 @@ public:
     freeStorageSlow();
   }
 
-  void freeStorageSlow() {
-    if (!Allocator)
-      return;
-    Allocator->Deallocate(DiagStorage);
-    DiagStorage = nullptr;
-  }
+  void freeStorageSlow();
 
   void AddTaggedVal(uint64_t V, DiagnosticsEngine::ArgumentKind Kind) const {
     if (!DiagStorage)
@@ -1258,16 +1219,7 @@ public:
     DiagStorage->DiagArgumentsVal[DiagStorage->NumDiagArgs++] = V;
   }
 
-  void AddString(StringRef V) const {
-    if (!DiagStorage)
-      DiagStorage = getStorage();
-
-    assert(DiagStorage->NumDiagArgs < DiagnosticStorage::MaxArguments &&
-           "Too many arguments to diagnostic!");
-    DiagStorage->DiagArgumentsKind[DiagStorage->NumDiagArgs] =
-        DiagnosticsEngine::ak_std_string;
-    DiagStorage->DiagArgumentsStr[DiagStorage->NumDiagArgs++] = std::string(V);
-  }
+  void AddString(StringRef V) const;
 
   void AddSourceRange(const CharSourceRange &R) const {
     if (!DiagStorage)
@@ -1276,15 +1228,7 @@ public:
     DiagStorage->DiagRanges.push_back(R);
   }
 
-  void AddFixItHint(const FixItHint &Hint) const {
-    if (Hint.isNull())
-      return;
-
-    if (!DiagStorage)
-      DiagStorage = getStorage();
-
-    DiagStorage->FixItHints.push_back(Hint);
-  }
+  void AddFixItHint(const FixItHint &Hint) const;
 
   /// Conversion of StreamingDiagnostic to bool always returns \c true.
   ///
@@ -1454,11 +1398,8 @@ inline const StreamingDiagnostic &operator<<(const StreamingDiagnostic &DB,
   return DB;
 }
 
-inline const StreamingDiagnostic &operator<<(const StreamingDiagnostic &DB,
-                                             const llvm::Twine &S) {
-  DB.AddString(S.str());
-  return DB;
-}
+const StreamingDiagnostic &operator<<(const StreamingDiagnostic &DB,
+                                      const llvm::Twine &S);
 
 inline const StreamingDiagnostic &operator<<(const StreamingDiagnostic &DB,
                                              std::string_view S) {
@@ -1486,21 +1427,11 @@ inline const StreamingDiagnostic &operator<<(const StreamingDiagnostic &DB,
   return DB;
 }
 
-inline const StreamingDiagnostic &operator<<(const StreamingDiagnostic &DB,
-                                             const llvm::APSInt &Int) {
-  DB.AddString(toString(Int, /*Radix=*/10, Int.isSigned(),
-                        /*formatAsCLiteral=*/false,
-                        /*UpperCase=*/true, /*InsertSeparators=*/true));
-  return DB;
-}
+const StreamingDiagnostic &operator<<(const StreamingDiagnostic &DB,
+                                      const llvm::APSInt &Int);
 
-inline const StreamingDiagnostic &operator<<(const StreamingDiagnostic &DB,
-                                             const llvm::APInt &Int) {
-  DB.AddString(toString(Int, /*Radix=*/10, /*Signed=*/false,
-                        /*formatAsCLiteral=*/false,
-                        /*UpperCase=*/true, /*InsertSeparators=*/true));
-  return DB;
-}
+const StreamingDiagnostic &operator<<(const StreamingDiagnostic &DB,
+                                      const llvm::APInt &Int);
 
 inline const StreamingDiagnostic &operator<<(const StreamingDiagnostic &DB,
                                              int I) {
