@@ -305,7 +305,7 @@ public:
     unsigned align =
         TypeLoc::getLocalAlignmentForType(QualType(getTypePtr(), 0));
     auto dataInt = reinterpret_cast<uintptr_t>(Data);
-    dataInt = llvm::alignTo(dataInt, align);
+    dataInt = llvm::alignToPowerOf2(dataInt, align);
     return UnqualTypeLoc(getTypePtr(), reinterpret_cast<void*>(dataInt));
   }
 
@@ -406,9 +406,9 @@ public:
   unsigned getLocalDataSize() const {
     unsigned size = sizeof(LocalData);
     unsigned extraAlign = asDerived()->getExtraLocalDataAlignment();
-    size = llvm::alignTo(size, extraAlign);
+    size = llvm::alignToPowerOf2(size, extraAlign);
     size += asDerived()->getExtraLocalDataSize();
-    size = llvm::alignTo(size, asDerived()->getLocalDataAlignment());
+    size = llvm::alignToPowerOf2(size, asDerived()->getLocalDataAlignment());
     return size;
   }
 
@@ -453,14 +453,14 @@ protected:
   void *getExtraLocalData() const {
     unsigned size = sizeof(LocalData);
     unsigned extraAlign = asDerived()->getExtraLocalDataAlignment();
-    size = llvm::alignTo(size, extraAlign);
+    size = llvm::alignToPowerOf2(size, extraAlign);
     return reinterpret_cast<char *>(Base::Data) + size;
   }
 
   void *getNonLocalData() const {
     auto data = reinterpret_cast<uintptr_t>(Base::Data);
     data += asDerived()->getLocalDataSize();
-    data = llvm::alignTo(data, getNextTypeAlign());
+    data = llvm::alignToPowerOf2(data, getNextTypeAlign());
     return reinterpret_cast<void*>(data);
   }
 

@@ -52,9 +52,14 @@ public:
 
 } // namespace
 
-SourceRange TypeLoc::getLocalSourceRangeImpl(TypeLoc TL) {
-  if (TL.isNull()) return SourceRange();
+static SourceRange getLocalSourceRangeFast(TypeLoc TL) {
+  if (TL.isNull())
+    return SourceRange();
   return TypeLocRanger().Visit(TL);
+}
+
+SourceRange TypeLoc::getLocalSourceRangeImpl(TypeLoc TL) {
+  return getLocalSourceRangeFast(TL);
 }
 
 namespace {
@@ -71,60 +76,88 @@ public:
 
 } // namespace
 
-/// Returns the alignment of the type source info data block.
-unsigned TypeLoc::getLocalAlignmentForType(QualType Ty) {
-  if (Ty.isNull()) return 1;
+static inline unsigned getLocalAlignmentForTypeFast(QualType Ty) {
+  if (Ty.isNull())
+    return 1;
   return TypeAligner().Visit(TypeLoc(Ty, nullptr));
 }
 
-namespace {
+/// Returns the alignment of the type source info data block.
+unsigned TypeLoc::getLocalAlignmentForType(QualType Ty) {
+  return getLocalAlignmentForTypeFast(Ty);
+}
 
-class TypeSizer : public TypeLocVisitor<TypeSizer, unsigned> {
-public:
-#define ABSTRACT_TYPELOC(CLASS, PARENT)
-#define TYPELOC(CLASS, PARENT) \
-  unsigned Visit##CLASS##TypeLoc(CLASS##TypeLoc TyLoc) { \
-    return TyLoc.getLocalDataSize(); \
-  }
-#include "clang/AST/TypeLocNodes.def"
-};
-
-} // namespace
+static inline bool extractInnerType(QualType Src, QualType &Dst) {
+  Dst = Src;
+  return true;
+}
+template <typename T>
+static inline bool extractInnerType(T, QualType &) {
+  return false;
+}
 
 /// Returns the size of the type source info data block.
 unsigned TypeLoc::getFullDataSizeForType(QualType Ty) {
   unsigned Total = 0;
-  TypeLoc TyLoc(Ty, nullptr);
   unsigned MaxAlign = 1;
-  while (!TyLoc.isNull()) {
-    unsigned Align = getLocalAlignmentForType(TyLoc.getType());
-    MaxAlign = std::max(Align, MaxAlign);
-    Total = llvm::alignTo(Total, Align);
-    Total += TypeSizer().Visit(TyLoc);
-    TyLoc = TyLoc.getNextTypeLoc();
-  }
-  Total = llvm::alignTo(Total, MaxAlign);
-  return Total;
-}
-
-namespace {
-
-class NextLoc : public TypeLocVisitor<NextLoc, TypeLoc> {
-public:
+  while (!Ty.isNull()) {
+    const Type *T = Ty.getTypePtr();
+    switch (T->getTypeClass()) {
 #define ABSTRACT_TYPELOC(CLASS, PARENT)
-#define TYPELOC(CLASS, PARENT) \
-  TypeLoc Visit##CLASS##TypeLoc(CLASS##TypeLoc TyLoc) { \
-    return TyLoc.getNextTypeLoc(); \
-  }
+#define TYPELOC(CLASS, PARENT)
+#define UNQUAL_TYPELOC(CLASS, PARENT)                                          \
+    case Type::CLASS: {                                                        \
+      CLASS##TypeLoc TLCasted = TypeLoc(T, nullptr).castAs<CLASS##TypeLoc>();  \
+      unsigned Align = TLCasted.getLocalDataAlignment();                       \
+      MaxAlign = std::max(Align, MaxAlign);                                    \
+      Total = llvm::alignToPowerOf2(Total, Align);                             \
+      Total += TLCasted.getLocalDataSize();                                    \
+      if (extractInnerType(TLCasted.getInnerType(), Ty))                       \
+        continue;                                                              \
+      return llvm::alignToPowerOf2(Total, MaxAlign);                           \
+    }
 #include "clang/AST/TypeLocNodes.def"
-};
-
-} // namespace
+    }
+  }
+  return llvm::alignToPowerOf2(Total, MaxAlign);
+}
 
 /// Get the next TypeLoc pointed by this TypeLoc, e.g for "int*" the
 /// TypeLoc is a PointerLoc and next TypeLoc is for "int".
 TypeLoc TypeLoc::getNextTypeLocImpl(TypeLoc TL) {
-  return NextLoc().Visit(TL);
+  if (TL.isNull())
+    return TypeLoc();
+  if (TL.getType().hasLocalQualifiers()) {
+    QualType UnqualTy(TL.getTypePtr(), 0);
+    unsigned NextAlign = getLocalAlignmentForTypeFast(UnqualTy);
+    uintptr_t NextData = llvm::alignToPowerOf2(
+        reinterpret_cast<uintptr_t>(TL.getOpaqueData()), NextAlign);
+    return TypeLoc(UnqualTy, reinterpret_cast<void *>(NextData));
+  }
+
+  QualType Inner;
+  unsigned LocalSize;
+  const Type *T = TL.getTypePtr();
+  switch (T->getTypeClass()) {
+#define ABSTRACT_TYPELOC(CLASS, PARENT)
+#define TYPELOC(CLASS, PARENT)
+#define UNQUAL_TYPELOC(CLASS, PARENT)                                          \
+  case Type::CLASS: {                                                          \
+    CLASS##TypeLoc TLCasted = TL.castAs<CLASS##TypeLoc>();                     \
+    if (extractInnerType(TLCasted.getInnerType(), Inner)) {                    \
+      LocalSize = TLCasted.getLocalDataSize();                                 \
+      break;                                                                   \
+    }                                                                          \
+    return TypeLoc();                                                          \
+  }
+#include "clang/AST/TypeLocNodes.def"
+  }
+
+  uintptr_t NextData =
+      reinterpret_cast<uintptr_t>(TL.getOpaqueData()) + LocalSize;
+  unsigned NextAlign = getLocalAlignmentForTypeFast(Inner);
+  NextData = llvm::alignToPowerOf2(NextData, NextAlign);
+  return TypeLoc(Inner, reinterpret_cast<void *>(NextData));
 }
 
 /// Initializes a type location, and all of its children
@@ -133,15 +166,33 @@ TypeLoc TypeLoc::getNextTypeLocImpl(TypeLoc TL) {
 void TypeLoc::initializeImpl(ASTContext &Context, TypeLoc TL,
                              SourceLocation Loc) {
   while (true) {
-    switch (TL.getTypeLocClass()) {
+    if (TL.getType().hasLocalQualifiers()) {
+      QualType UnqualTy(TL.getTypePtr(), 0);
+      unsigned NextAlign = getLocalAlignmentForTypeFast(UnqualTy);
+      uintptr_t NextData = llvm::alignToPowerOf2(
+          reinterpret_cast<uintptr_t>(TL.getOpaqueData()), NextAlign);
+      TL = TypeLoc(UnqualTy, reinterpret_cast<void *>(NextData));
+      if (!TL)
+        return;
+      continue;
+    }
+    const Type *T = TL.getTypePtr();
+    switch (T->getTypeClass()) {
 #define ABSTRACT_TYPELOC(CLASS, PARENT)
-#define TYPELOC(CLASS, PARENT)        \
-    case CLASS: {                     \
-      CLASS##TypeLoc TLCasted = TL.castAs<CLASS##TypeLoc>(); \
-      TLCasted.initializeLocal(Context, Loc);  \
-      TL = TLCasted.getNextTypeLoc(); \
-      if (!TL) return;                \
-      continue;                       \
+#define TYPELOC(CLASS, PARENT)
+#define UNQUAL_TYPELOC(CLASS, PARENT)                                          \
+    case Type::CLASS: {                                                        \
+      CLASS##TypeLoc TLCasted = TL.castAs<CLASS##TypeLoc>();                   \
+      TLCasted.initializeLocal(Context, Loc);                                  \
+      QualType Inner;                                                          \
+      if (!extractInnerType(TLCasted.getInnerType(), Inner) || Inner.isNull()) \
+        return;                                                                \
+      uintptr_t NextData = reinterpret_cast<uintptr_t>(TL.getOpaqueData()) +   \
+                           TLCasted.getLocalDataSize();                        \
+      unsigned NextAlign = getLocalAlignmentForTypeFast(Inner);                \
+      NextData = llvm::alignToPowerOf2(NextData, NextAlign);                   \
+      TL = TypeLoc(Inner, reinterpret_cast<void *>(NextData));                 \
+      continue;                                                                \
     }
 #include "clang/AST/TypeLocNodes.def"
     }
@@ -172,12 +223,9 @@ void TypeLoc::copy(TypeLoc other) {
   // If both data pointers are aligned to the maximum alignment, we
   // can memcpy because getFullDataSize() accurately reflects the
   // layout of the data.
-  if (reinterpret_cast<uintptr_t>(Data) ==
-          llvm::alignTo(reinterpret_cast<uintptr_t>(Data),
-                        TypeLocMaxDataAlign) &&
-      reinterpret_cast<uintptr_t>(other.Data) ==
-          llvm::alignTo(reinterpret_cast<uintptr_t>(other.Data),
-                        TypeLocMaxDataAlign)) {
+  if (((reinterpret_cast<uintptr_t>(Data) |
+        reinterpret_cast<uintptr_t>(other.Data)) &
+       (TypeLocMaxDataAlign - 1)) == 0) {
     memcpy(Data, other.Data, getFullDataSize());
     return;
   }
@@ -186,21 +234,21 @@ void TypeLoc::copy(TypeLoc other) {
   TypeLoc TL(getType(), Data);
   do {
     TypeLocCopier(other).Visit(TL);
-    other = other.getNextTypeLoc();
-  } while ((TL = TL.getNextTypeLoc()));
+    other = getNextTypeLocImpl(other);
+  } while ((TL = getNextTypeLocImpl(TL)));
 }
 
 SourceLocation TypeLoc::getBeginLoc() const {
   TypeLoc Cur = *this;
-  TypeLoc LeftMost = Cur;
+  SourceLocation LeftMostLoc;
   while (true) {
     switch (Cur.getTypeLocClass()) {
     case FunctionProto:
       if (Cur.castAs<FunctionProtoTypeLoc>().getTypePtr()
-              ->hasTrailingReturn()) {
-        LeftMost = Cur;
-        break;
-      }
+              ->hasTrailingReturn())
+        return Cur.castAs<FunctionProtoTypeLoc>()
+            .getLocalSourceRange()
+            .getBegin();
       [[fallthrough]];
     case FunctionNoProto:
     case ConstantArray:
@@ -209,19 +257,23 @@ SourceLocation TypeLoc::getBeginLoc() const {
     case VariableArray:
       // FIXME: Currently QualifiedTypeLoc does not have a source range
     case Qualified:
-      Cur = Cur.getNextTypeLoc();
+      Cur = getNextTypeLocImpl(Cur);
       continue;
-    default:
-      if (Cur.getLocalSourceRange().getBegin().isValid())
-        LeftMost = Cur;
-      Cur = Cur.getNextTypeLoc();
+    default: {
+      SourceLocation Loc = getLocalSourceRangeFast(Cur).getBegin();
+      if (Loc.isValid())
+        LeftMostLoc = Loc;
+      Cur = getNextTypeLocImpl(Cur);
       if (Cur.isNull())
         break;
       continue;
+    }
     } // switch
     break;
   } // while
-  return LeftMost.getLocalSourceRange().getBegin();
+  if (LeftMostLoc.isValid())
+    return LeftMostLoc;
+  return getLocalSourceRangeFast(*this).getBegin();
 }
 
 SourceLocation TypeLoc::getEndLoc() const {
@@ -232,7 +284,7 @@ SourceLocation TypeLoc::getEndLoc() const {
     default:
       if (!Last)
         Last = Cur;
-      return Last.getLocalSourceRange().getEnd();
+      return getLocalSourceRangeFast(Last).getEnd();
     case Paren:
     case ConstantArray:
     case DependentSizedArray:
@@ -268,7 +320,7 @@ SourceLocation TypeLoc::getEndLoc() const {
     case Qualified:
       break;
     }
-    Cur = Cur.getNextTypeLoc();
+    Cur = getNextTypeLocImpl(Cur);
   }
 }
 
