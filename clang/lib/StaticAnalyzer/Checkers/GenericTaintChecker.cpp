@@ -572,179 +572,213 @@ void GenericTaintChecker::initTaintRules(CheckerContext &C) const {
       std::vector<std::pair<CallDescription, GenericTaintRule>>;
   using TR = GenericTaintRule;
 
-  RulesConstructionTy GlobalCRules{
+  constexpr ArgIdxTy NoArg = -2;
+  struct ArgSpec {
+    ArgIdxTy Args[4] = {NoArg, NoArg, NoArg, NoArg};
+    ArgIdxTy Variadic = NoArg;
+
+    ArgSet toArgSet() const {
+      ArgVecTy Vec;
+      for (ArgIdxTy A : Args)
+        if (A != NoArg)
+          Vec.push_back(A);
+      return ArgSet(std::move(Vec), Variadic != NoArg
+                                        ? std::optional<ArgIdxTy>(Variadic)
+                                        : std::nullopt);
+    }
+  };
+  enum class RuleKind : uint8_t { Source, Prop, Sink };
+  struct StaticRuleEntry {
+    CDM Mode;
+    llvm::StringLiteral Name;
+    RuleKind Kind;
+    ArgSpec First;
+    ArgSpec Second = {};
+    llvm::StringLiteral Msg = "";
+  };
+
+  static constexpr StaticRuleEntry DefaultRules[] = {
       // Sources
-      {{CDM::CLibrary, {"fdopen"}}, TR::Source({{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"fopen"}}, TR::Source({{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"freopen"}}, TR::Source({{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"getch"}}, TR::Source({{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"getchar"}}, TR::Source({{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"getchar_unlocked"}}, TR::Source({{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"gets"}}, TR::Source({{0, ReturnValueIndex}})},
-      {{CDM::CLibrary, {"gets_s"}}, TR::Source({{0, ReturnValueIndex}})},
-      {{CDM::CLibrary, {"scanf"}}, TR::Source({{}, 1})},
-      {{CDM::CLibrary, {"scanf_s"}}, TR::Source({{}, 1})},
-      {{CDM::CLibrary, {"wgetch"}}, TR::Source({{ReturnValueIndex}})},
+      {CDM::CLibrary, "fdopen", RuleKind::Source, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "fopen", RuleKind::Source, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "freopen", RuleKind::Source, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "getch", RuleKind::Source, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "getchar", RuleKind::Source, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "getchar_unlocked", RuleKind::Source,
+       {{ReturnValueIndex}}},
+      {CDM::CLibrary, "gets", RuleKind::Source, {{0, ReturnValueIndex}}},
+      {CDM::CLibrary, "gets_s", RuleKind::Source, {{0, ReturnValueIndex}}},
+      {CDM::CLibrary, "scanf", RuleKind::Source, {{}, 1}},
+      {CDM::CLibrary, "scanf_s", RuleKind::Source, {{}, 1}},
+      {CDM::CLibrary, "wgetch", RuleKind::Source, {{ReturnValueIndex}}},
       // Sometimes the line between taint sources and propagators is blurry.
       // _IO_getc is choosen to be a source, but could also be a propagator.
       // This way it is simpler, as modeling it as a propagator would require
       // to model the possible sources of _IO_FILE * values, which the _IO_getc
       // function takes as parameters.
-      {{CDM::CLibrary, {"_IO_getc"}}, TR::Source({{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"getcwd"}}, TR::Source({{0, ReturnValueIndex}})},
-      {{CDM::CLibrary, {"getwd"}}, TR::Source({{0, ReturnValueIndex}})},
-      {{CDM::CLibrary, {"readlink"}}, TR::Source({{1, ReturnValueIndex}})},
-      {{CDM::CLibrary, {"readlinkat"}}, TR::Source({{2, ReturnValueIndex}})},
-      {{CDM::CLibrary, {"get_current_dir_name"}},
-       TR::Source({{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"gethostname"}}, TR::Source({{0}})},
-      {{CDM::CLibrary, {"getnameinfo"}}, TR::Source({{2, 4}})},
-      {{CDM::CLibrary, {"getseuserbyname"}}, TR::Source({{1, 2}})},
-      {{CDM::CLibrary, {"getgroups"}}, TR::Source({{1, ReturnValueIndex}})},
-      {{CDM::CLibrary, {"getlogin"}}, TR::Source({{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"getlogin_r"}}, TR::Source({{0}})},
+      {CDM::CLibrary, "_IO_getc", RuleKind::Source, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "getcwd", RuleKind::Source, {{0, ReturnValueIndex}}},
+      {CDM::CLibrary, "getwd", RuleKind::Source, {{0, ReturnValueIndex}}},
+      {CDM::CLibrary, "readlink", RuleKind::Source, {{1, ReturnValueIndex}}},
+      {CDM::CLibrary, "readlinkat", RuleKind::Source, {{2, ReturnValueIndex}}},
+      {CDM::CLibrary, "get_current_dir_name", RuleKind::Source,
+       {{ReturnValueIndex}}},
+      {CDM::CLibrary, "gethostname", RuleKind::Source, {{0}}},
+      {CDM::CLibrary, "getnameinfo", RuleKind::Source, {{2, 4}}},
+      {CDM::CLibrary, "getseuserbyname", RuleKind::Source, {{1, 2}}},
+      {CDM::CLibrary, "getgroups", RuleKind::Source, {{1, ReturnValueIndex}}},
+      {CDM::CLibrary, "getlogin", RuleKind::Source, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "getlogin_r", RuleKind::Source, {{0}}},
 
       // Props
-      {{CDM::CLibrary, {"accept"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"atoi"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"atol"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"atoll"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"fgetc"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"fgetln"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibraryMaybeHardened, {"fgets"}},
-       TR::Prop({{2}}, {{0, ReturnValueIndex}})},
-      {{CDM::CLibraryMaybeHardened, {"fgetws"}},
-       TR::Prop({{2}}, {{0, ReturnValueIndex}})},
-      {{CDM::CLibrary, {"fscanf"}}, TR::Prop({{0}}, {{}, 2})},
-      {{CDM::CLibrary, {"fscanf_s"}}, TR::Prop({{0}}, {{}, 2})},
-      {{CDM::CLibrary, {"sscanf"}}, TR::Prop({{0}}, {{}, 2})},
-      {{CDM::CLibrary, {"sscanf_s"}}, TR::Prop({{0}}, {{}, 2})},
+      {CDM::CLibrary, "accept", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "atoi", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "atol", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "atoll", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "fgetc", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "fgetln", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibraryMaybeHardened, "fgets", RuleKind::Prop, {{2}},
+       {{0, ReturnValueIndex}}},
+      {CDM::CLibraryMaybeHardened, "fgetws", RuleKind::Prop, {{2}},
+       {{0, ReturnValueIndex}}},
+      {CDM::CLibrary, "fscanf", RuleKind::Prop, {{0}}, {{}, 2}},
+      {CDM::CLibrary, "fscanf_s", RuleKind::Prop, {{0}}, {{}, 2}},
+      {CDM::CLibrary, "sscanf", RuleKind::Prop, {{0}}, {{}, 2}},
+      {CDM::CLibrary, "sscanf_s", RuleKind::Prop, {{0}}, {{}, 2}},
 
-      {{CDM::CLibrary, {"getc"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"getc_unlocked"}},
-       TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"getdelim"}}, TR::Prop({{3}}, {{0}})},
+      {CDM::CLibrary, "getc", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "getc_unlocked", RuleKind::Prop, {{0}},
+       {{ReturnValueIndex}}},
+      {CDM::CLibrary, "getdelim", RuleKind::Prop, {{3}}, {{0}}},
       // TODO: this intends to match the C function `getline()`, but the call
       // description also matches the C++ function `std::getline()`; it should
       // be ruled out by some additional logic.
-      {{CDM::CLibrary, {"getline"}}, TR::Prop({{2}}, {{0}})},
-      {{CDM::CLibrary, {"getw"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibraryMaybeHardened, {"pread"}},
-       TR::Prop({{0, 1, 2, 3}}, {{1, ReturnValueIndex}})},
-      {{CDM::CLibraryMaybeHardened, {"read"}},
-       TR::Prop({{0, 2}}, {{1, ReturnValueIndex}})},
-      {{CDM::CLibraryMaybeHardened, {"fread"}},
-       TR::Prop({{3}}, {{0, ReturnValueIndex}})},
-      {{CDM::CLibraryMaybeHardened, {"recv"}},
-       TR::Prop({{0}}, {{1, ReturnValueIndex}})},
-      {{CDM::CLibraryMaybeHardened, {"recvfrom"}},
-       TR::Prop({{0}}, {{1, ReturnValueIndex}})},
+      {CDM::CLibrary, "getline", RuleKind::Prop, {{2}}, {{0}}},
+      {CDM::CLibrary, "getw", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibraryMaybeHardened, "pread", RuleKind::Prop, {{0, 1, 2, 3}},
+       {{1, ReturnValueIndex}}},
+      {CDM::CLibraryMaybeHardened, "read", RuleKind::Prop, {{0, 2}},
+       {{1, ReturnValueIndex}}},
+      {CDM::CLibraryMaybeHardened, "fread", RuleKind::Prop, {{3}},
+       {{0, ReturnValueIndex}}},
+      {CDM::CLibraryMaybeHardened, "recv", RuleKind::Prop, {{0}},
+       {{1, ReturnValueIndex}}},
+      {CDM::CLibraryMaybeHardened, "recvfrom", RuleKind::Prop, {{0}},
+       {{1, ReturnValueIndex}}},
 
-      {{CDM::CLibrary, {"ttyname"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"ttyname_r"}},
-       TR::Prop({{0}}, {{1, ReturnValueIndex}})},
+      {CDM::CLibrary, "ttyname", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "ttyname_r", RuleKind::Prop, {{0}},
+       {{1, ReturnValueIndex}}},
 
-      {{CDM::CLibrary, {"basename"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"dirname"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"fnmatch"}}, TR::Prop({{1}}, {{ReturnValueIndex}})},
+      {CDM::CLibrary, "basename", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "dirname", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "fnmatch", RuleKind::Prop, {{1}}, {{ReturnValueIndex}}},
 
-      {{CDM::CLibrary, {"mbtowc"}}, TR::Prop({{1}}, {{0, ReturnValueIndex}})},
-      {{CDM::CLibrary, {"wctomb"}}, TR::Prop({{1}}, {{0, ReturnValueIndex}})},
-      {{CDM::CLibrary, {"wcwidth"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
+      {CDM::CLibrary, "mbtowc", RuleKind::Prop, {{1}}, {{0, ReturnValueIndex}}},
+      {CDM::CLibrary, "wctomb", RuleKind::Prop, {{1}}, {{0, ReturnValueIndex}}},
+      {CDM::CLibrary, "wcwidth", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
 
-      {{CDM::CLibrary, {"memcmp"}},
-       TR::Prop({{0, 1, 2}}, {{ReturnValueIndex}})},
-      {{CDM::CLibraryMaybeHardened, {"memcpy"}},
-       TR::Prop({{1, 2}}, {{0, ReturnValueIndex}})},
-      {{CDM::CLibraryMaybeHardened, {"memmove"}},
-       TR::Prop({{1, 2}}, {{0, ReturnValueIndex}})},
-      {{CDM::CLibraryMaybeHardened, {"bcopy"}}, TR::Prop({{0, 2}}, {{1}})},
+      {CDM::CLibrary, "memcmp", RuleKind::Prop, {{0, 1, 2}},
+       {{ReturnValueIndex}}},
+      {CDM::CLibraryMaybeHardened, "memcpy", RuleKind::Prop, {{1, 2}},
+       {{0, ReturnValueIndex}}},
+      {CDM::CLibraryMaybeHardened, "memmove", RuleKind::Prop, {{1, 2}},
+       {{0, ReturnValueIndex}}},
+      {CDM::CLibraryMaybeHardened, "bcopy", RuleKind::Prop, {{0, 2}}, {{1}}},
 
       // Note: "memmem" and its variants search for a byte sequence ("needle")
       // in a larger area ("haystack"). Currently we only propagate taint from
       // the haystack to the result, but in theory tampering with the needle
       // could also produce incorrect results.
-      {{CDM::CLibrary, {"memmem"}}, TR::Prop({{0, 1}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"strstr"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"strcasestr"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
+      {CDM::CLibrary, "memmem", RuleKind::Prop, {{0, 1}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "strstr", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "strcasestr", RuleKind::Prop, {{0}},
+       {{ReturnValueIndex}}},
 
       // Analogously, the following functions search for a byte within a buffer
       // and we only propagate taint from the buffer to the result.
-      {{CDM::CLibraryMaybeHardened, {"memchr"}},
-       TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibraryMaybeHardened, {"memrchr"}},
-       TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"rawmemchr"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibraryMaybeHardened, {"strchr"}},
-       TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibraryMaybeHardened, {"strrchr"}},
-       TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibraryMaybeHardened, {"strchrnul"}},
-       TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"index"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"rindex"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
+      {CDM::CLibraryMaybeHardened, "memchr", RuleKind::Prop, {{0}},
+       {{ReturnValueIndex}}},
+      {CDM::CLibraryMaybeHardened, "memrchr", RuleKind::Prop, {{0}},
+       {{ReturnValueIndex}}},
+      {CDM::CLibrary, "rawmemchr", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibraryMaybeHardened, "strchr", RuleKind::Prop, {{0}},
+       {{ReturnValueIndex}}},
+      {CDM::CLibraryMaybeHardened, "strrchr", RuleKind::Prop, {{0}},
+       {{ReturnValueIndex}}},
+      {CDM::CLibraryMaybeHardened, "strchrnul", RuleKind::Prop, {{0}},
+       {{ReturnValueIndex}}},
+      {CDM::CLibrary, "index", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "rindex", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
 
       // FIXME: In case of arrays, only the first element of the array gets
       // tainted.
-      {{CDM::CLibrary, {"qsort"}}, TR::Prop({{0}}, {{0}})},
-      {{CDM::CLibrary, {"qsort_r"}}, TR::Prop({{0}}, {{0}})},
+      {CDM::CLibrary, "qsort", RuleKind::Prop, {{0}}, {{0}}},
+      {CDM::CLibrary, "qsort_r", RuleKind::Prop, {{0}}, {{0}}},
 
-      {{CDM::CLibrary, {"strcmp"}}, TR::Prop({{0, 1}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"strcasecmp"}},
-       TR::Prop({{0, 1}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"strncmp"}},
-       TR::Prop({{0, 1, 2}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"strncasecmp"}},
-       TR::Prop({{0, 1, 2}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"strspn"}}, TR::Prop({{0, 1}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"strcspn"}}, TR::Prop({{0, 1}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"strpbrk"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
+      {CDM::CLibrary, "strcmp", RuleKind::Prop, {{0, 1}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "strcasecmp", RuleKind::Prop, {{0, 1}},
+       {{ReturnValueIndex}}},
+      {CDM::CLibrary, "strncmp", RuleKind::Prop, {{0, 1, 2}},
+       {{ReturnValueIndex}}},
+      {CDM::CLibrary, "strncasecmp", RuleKind::Prop, {{0, 1, 2}},
+       {{ReturnValueIndex}}},
+      {CDM::CLibrary, "strspn", RuleKind::Prop, {{0, 1}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "strcspn", RuleKind::Prop, {{0, 1}},
+       {{ReturnValueIndex}}},
+      {CDM::CLibrary, "strpbrk", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
 
-      {{CDM::CLibrary, {"strndup"}}, TR::Prop({{0, 1}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"strndupa"}}, TR::Prop({{0, 1}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"strdup"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"strdupa"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"wcsdup"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
+      {CDM::CLibrary, "strndup", RuleKind::Prop, {{0, 1}},
+       {{ReturnValueIndex}}},
+      {CDM::CLibrary, "strndupa", RuleKind::Prop, {{0, 1}},
+       {{ReturnValueIndex}}},
+      {CDM::CLibrary, "strdup", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "strdupa", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "wcsdup", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
 
       // strlen, wcslen, strnlen and alike intentionally don't propagate taint.
       // See the details here: https://github.com/llvm/llvm-project/pull/66086
 
-      {{CDM::CLibrary, {"strtol"}}, TR::Prop({{0}}, {{1, ReturnValueIndex}})},
-      {{CDM::CLibrary, {"strtoll"}}, TR::Prop({{0}}, {{1, ReturnValueIndex}})},
-      {{CDM::CLibrary, {"strtoul"}}, TR::Prop({{0}}, {{1, ReturnValueIndex}})},
-      {{CDM::CLibrary, {"strtoull"}}, TR::Prop({{0}}, {{1, ReturnValueIndex}})},
+      {CDM::CLibrary, "strtol", RuleKind::Prop, {{0}}, {{1, ReturnValueIndex}}},
+      {CDM::CLibrary, "strtoll", RuleKind::Prop, {{0}},
+       {{1, ReturnValueIndex}}},
+      {CDM::CLibrary, "strtoul", RuleKind::Prop, {{0}},
+       {{1, ReturnValueIndex}}},
+      {CDM::CLibrary, "strtoull", RuleKind::Prop, {{0}},
+       {{1, ReturnValueIndex}}},
 
-      {{CDM::CLibrary, {"tolower"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"toupper"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
+      {CDM::CLibrary, "tolower", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "toupper", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
 
-      {{CDM::CLibrary, {"isalnum"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"isalpha"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"isascii"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"isblank"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"iscntrl"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"isdigit"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"isgraph"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"islower"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"isprint"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"ispunct"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"isspace"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"isupper"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
-      {{CDM::CLibrary, {"isxdigit"}}, TR::Prop({{0}}, {{ReturnValueIndex}})},
+      {CDM::CLibrary, "isalnum", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "isalpha", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "isascii", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "isblank", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "iscntrl", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "isdigit", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "isgraph", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "islower", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "isprint", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "ispunct", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "isspace", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "isupper", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
+      {CDM::CLibrary, "isxdigit", RuleKind::Prop, {{0}}, {{ReturnValueIndex}}},
 
-      {{CDM::CLibraryMaybeHardened, {"strcpy"}},
-       TR::Prop({{1}}, {{0, ReturnValueIndex}})},
-      {{CDM::CLibraryMaybeHardened, {"stpcpy"}},
-       TR::Prop({{1}}, {{0, ReturnValueIndex}})},
-      {{CDM::CLibraryMaybeHardened, {"strcat"}},
-       TR::Prop({{0, 1}}, {{0, ReturnValueIndex}})},
-      {{CDM::CLibraryMaybeHardened, {"wcsncat"}},
-       TR::Prop({{0, 1}}, {{0, ReturnValueIndex}})},
-      {{CDM::CLibraryMaybeHardened, {"strncpy"}},
-       TR::Prop({{1, 2}}, {{0, ReturnValueIndex}})},
-      {{CDM::CLibraryMaybeHardened, {"strncat"}},
-       TR::Prop({{0, 1, 2}}, {{0, ReturnValueIndex}})},
-      {{CDM::CLibraryMaybeHardened, {"strlcpy"}}, TR::Prop({{1, 2}}, {{0}})},
-      {{CDM::CLibraryMaybeHardened, {"strlcat"}}, TR::Prop({{0, 1, 2}}, {{0}})},
+      {CDM::CLibraryMaybeHardened, "strcpy", RuleKind::Prop, {{1}},
+       {{0, ReturnValueIndex}}},
+      {CDM::CLibraryMaybeHardened, "stpcpy", RuleKind::Prop, {{1}},
+       {{0, ReturnValueIndex}}},
+      {CDM::CLibraryMaybeHardened, "strcat", RuleKind::Prop, {{0, 1}},
+       {{0, ReturnValueIndex}}},
+      {CDM::CLibraryMaybeHardened, "wcsncat", RuleKind::Prop, {{0, 1}},
+       {{0, ReturnValueIndex}}},
+      {CDM::CLibraryMaybeHardened, "strncpy", RuleKind::Prop, {{1, 2}},
+       {{0, ReturnValueIndex}}},
+      {CDM::CLibraryMaybeHardened, "strncat", RuleKind::Prop, {{0, 1, 2}},
+       {{0, ReturnValueIndex}}},
+      {CDM::CLibraryMaybeHardened, "strlcpy", RuleKind::Prop, {{1, 2}}, {{0}}},
+      {CDM::CLibraryMaybeHardened, "strlcat", RuleKind::Prop, {{0, 1, 2}},
+       {{0}}},
 
       // Usually the matching mode `CDM::CLibraryMaybeHardened` is sufficient
       // for unified handling of a function `FOO()` and its hardened variant
@@ -752,35 +786,43 @@ void GenericTaintChecker::initTaintRules(CheckerContext &C) const {
       // hardened variants are inserted into the middle of the parameter list,
       // so that would not work in their case.
       // int snprintf(char * str, size_t maxlen, const char * format, ...);
-      {{CDM::CLibrary, {"snprintf"}},
-       TR::Prop({{1, 2}, 3}, {{0, ReturnValueIndex}})},
+      {CDM::CLibrary, "snprintf", RuleKind::Prop, {{1, 2}, 3},
+       {{0, ReturnValueIndex}}},
       // int sprintf(char * str, const char * format, ...);
-      {{CDM::CLibrary, {"sprintf"}},
-       TR::Prop({{1}, 2}, {{0, ReturnValueIndex}})},
+      {CDM::CLibrary, "sprintf", RuleKind::Prop, {{1}, 2},
+       {{0, ReturnValueIndex}}},
       // int __snprintf_chk(char * str, size_t maxlen, int flag, size_t strlen,
       //                    const char * format, ...);
-      {{CDM::CLibrary, {"__snprintf_chk"}},
-       TR::Prop({{1, 4}, 5}, {{0, ReturnValueIndex}})},
+      {CDM::CLibrary, "__snprintf_chk", RuleKind::Prop, {{1, 4}, 5},
+       {{0, ReturnValueIndex}}},
       // int __sprintf_chk(char * str, int flag, size_t strlen, const char *
       //                   format, ...);
-      {{CDM::CLibrary, {"__sprintf_chk"}},
-       TR::Prop({{3}, 4}, {{0, ReturnValueIndex}})},
+      {CDM::CLibrary, "__sprintf_chk", RuleKind::Prop, {{3}, 4},
+       {{0, ReturnValueIndex}}},
 
       // Sinks
-      {{CDM::CLibrary, {"system"}}, TR::Sink({{0}}, MsgSanitizeSystemArgs)},
-      {{CDM::CLibrary, {"popen"}}, TR::Sink({{0}}, MsgSanitizeSystemArgs)},
-      {{CDM::CLibrary, {"execl"}}, TR::Sink({{}, {0}}, MsgSanitizeSystemArgs)},
-      {{CDM::CLibrary, {"execle"}}, TR::Sink({{}, {0}}, MsgSanitizeSystemArgs)},
-      {{CDM::CLibrary, {"execlp"}}, TR::Sink({{}, {0}}, MsgSanitizeSystemArgs)},
-      {{CDM::CLibrary, {"execv"}}, TR::Sink({{0, 1}}, MsgSanitizeSystemArgs)},
-      {{CDM::CLibrary, {"execve"}},
-       TR::Sink({{0, 1, 2}}, MsgSanitizeSystemArgs)},
-      {{CDM::CLibrary, {"fexecve"}},
-       TR::Sink({{0, 1, 2}}, MsgSanitizeSystemArgs)},
-      {{CDM::CLibrary, {"execvp"}}, TR::Sink({{0, 1}}, MsgSanitizeSystemArgs)},
-      {{CDM::CLibrary, {"execvpe"}},
-       TR::Sink({{0, 1, 2}}, MsgSanitizeSystemArgs)},
-      {{CDM::CLibrary, {"dlopen"}}, TR::Sink({{0}}, MsgSanitizeSystemArgs)},
+      {CDM::CLibrary, "system", RuleKind::Sink, {{0}}, {},
+       MsgSanitizeSystemArgs},
+      {CDM::CLibrary, "popen", RuleKind::Sink, {{0}}, {},
+       MsgSanitizeSystemArgs},
+      {CDM::CLibrary, "execl", RuleKind::Sink, {{}, 0}, {},
+       MsgSanitizeSystemArgs},
+      {CDM::CLibrary, "execle", RuleKind::Sink, {{}, 0}, {},
+       MsgSanitizeSystemArgs},
+      {CDM::CLibrary, "execlp", RuleKind::Sink, {{}, 0}, {},
+       MsgSanitizeSystemArgs},
+      {CDM::CLibrary, "execv", RuleKind::Sink, {{0, 1}}, {},
+       MsgSanitizeSystemArgs},
+      {CDM::CLibrary, "execve", RuleKind::Sink, {{0, 1, 2}}, {},
+       MsgSanitizeSystemArgs},
+      {CDM::CLibrary, "fexecve", RuleKind::Sink, {{0, 1, 2}}, {},
+       MsgSanitizeSystemArgs},
+      {CDM::CLibrary, "execvp", RuleKind::Sink, {{0, 1}}, {},
+       MsgSanitizeSystemArgs},
+      {CDM::CLibrary, "execvpe", RuleKind::Sink, {{0, 1, 2}}, {},
+       MsgSanitizeSystemArgs},
+      {CDM::CLibrary, "dlopen", RuleKind::Sink, {{0}}, {},
+       MsgSanitizeSystemArgs},
 
       // malloc, calloc, alloca, realloc, memccpy
       // are intentionally not marked as taint sinks because unconditional
@@ -788,10 +830,29 @@ void GenericTaintChecker::initTaintRules(CheckerContext &C) const {
       // These taint sinks should be implemented in other checkers with more
       // sophisticated sanitation heuristics.
 
-      {{CDM::CLibrary, {"setproctitle"}},
-       TR::Sink({{0}, 1}, MsgUncontrolledFormatString)},
-      {{CDM::CLibrary, {"setproctitle_fast"}},
-       TR::Sink({{0}, 1}, MsgUncontrolledFormatString)}};
+      {CDM::CLibrary, "setproctitle", RuleKind::Sink, {{0}, 1}, {},
+       MsgUncontrolledFormatString},
+      {CDM::CLibrary, "setproctitle_fast", RuleKind::Sink, {{0}, 1}, {},
+       MsgUncontrolledFormatString},
+  };
+
+  RulesConstructionTy GlobalCRules;
+  GlobalCRules.reserve(std::size(DefaultRules) + 2);
+  for (const StaticRuleEntry &E : DefaultRules) {
+    GenericTaintRule Rule = [&]() {
+      switch (E.Kind) {
+      case RuleKind::Source:
+        return TR::Source(E.First.toArgSet());
+      case RuleKind::Prop:
+        return TR::Prop(E.First.toArgSet(), E.Second.toArgSet());
+      case RuleKind::Sink:
+        return TR::Sink(E.First.toArgSet(), E.Msg);
+      }
+      llvm_unreachable("Unknown RuleKind");
+    }();
+    GlobalCRules.emplace_back(CallDescription(E.Mode, {E.Name}),
+                              std::move(Rule));
+  }
 
   if (TR::UntrustedEnv(C)) {
     // void setproctitle_init(int argc, char *argv[], char *envp[])
