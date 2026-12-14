@@ -573,24 +573,12 @@ public:
   std::string DumpMinimizationHintsPath;
 
 public:
-  FrontendOptions()
-      : DisableFree(false), RelocatablePCH(false), ShowHelp(false),
-        ShowStats(false), AppendStats(false), ShowVersion(false),
-        FixWhatYouCan(false), FixOnlyWarnings(false), FixAndRecompile(false),
-        FixToTemporaries(false), SkipFunctionBodies(false),
-        UseGlobalModuleIndex(true), GenerateGlobalModuleIndex(true),
-        ASTDumpDecls(false), ASTDumpLookups(false),
-        BuildingImplicitModule(false), BuildingImplicitModuleUsesLock(true),
-        ModulesEmbedAllFiles(false), IncludeTimestamps(true),
-        UseTemporary(true), AllowPCMWithCompilerErrors(false),
-        ModulesShareFileManager(true), EmitSymbolGraph(false),
-        EmitExtensionSymbolGraphs(false),
-        EmitSymbolGraphSymbolLabelsForTesting(false),
-        EmitPrettySymbolGraphs(false), GenReducedBMI(false),
-        UseClangIRPipeline(false), ClangIRDisablePasses(false),
-        ClangIRDisableCIRVerifier(false), ClangIREnableIdiomRecognizer(false),
-        ClangIRCallConvLowering(true), ClangIRLibOptEnabled(false),
-        TimeTraceGranularity(500), TimeTraceVerbose(false) {}
+  FrontendOptions();
+  FrontendOptions(const FrontendOptions &);
+  FrontendOptions(FrontendOptions &&);
+  FrontendOptions &operator=(const FrontendOptions &);
+  FrontendOptions &operator=(FrontendOptions &&);
+  ~FrontendOptions();
 
   /// getInputKindForExtension - Return the appropriate input kind for a file
   /// extension. For example, "c" would return Language::C.

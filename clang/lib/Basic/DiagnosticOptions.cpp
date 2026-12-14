@@ -21,4 +21,17 @@ raw_ostream &operator<<(raw_ostream &Out, DiagnosticLevelMask M) {
   return Out << static_cast<UT>(M);
 }
 
+DiagnosticOptions::DiagnosticOptions() {
+#define DIAGOPT(Name, Bits, Default) Name = Default;
+#define ENUM_DIAGOPT(Name, Type, Bits, Default) set##Name(Default);
+#include "clang/Basic/DiagnosticOptions.def"
+}
+
+DiagnosticOptions::DiagnosticOptions(const DiagnosticOptions &) = default;
+DiagnosticOptions::DiagnosticOptions(DiagnosticOptions &&) = default;
+DiagnosticOptions &
+DiagnosticOptions::operator=(const DiagnosticOptions &) = default;
+DiagnosticOptions &DiagnosticOptions::operator=(DiagnosticOptions &&) = default;
+DiagnosticOptions::~DiagnosticOptions() = default;
+
 } // namespace clang

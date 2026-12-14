@@ -148,11 +148,12 @@ public:
   void set##Name(Type Value) { Name = static_cast<unsigned>(Value); }
 #include "clang/Basic/DiagnosticOptions.def"
 
-  DiagnosticOptions() {
-#define DIAGOPT(Name, Bits, Default) Name = Default;
-#define ENUM_DIAGOPT(Name, Type, Bits, Default) set##Name(Default);
-#include "clang/Basic/DiagnosticOptions.def"
-  }
+  DiagnosticOptions();
+  DiagnosticOptions(const DiagnosticOptions &);
+  DiagnosticOptions(DiagnosticOptions &&);
+  DiagnosticOptions &operator=(const DiagnosticOptions &);
+  DiagnosticOptions &operator=(DiagnosticOptions &&);
+  ~DiagnosticOptions();
 
   /// Resolve the color mode against a stream's capability.
   bool showColors(bool StreamHasColors) const {

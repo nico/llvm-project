@@ -663,6 +663,11 @@ public:
 #include "clang/Basic/CodeGenOptions.def"
 
   CodeGenOptions();
+  CodeGenOptions(const CodeGenOptions &);
+  CodeGenOptions(CodeGenOptions &&);
+  CodeGenOptions &operator=(const CodeGenOptions &);
+  CodeGenOptions &operator=(CodeGenOptions &&);
+  ~CodeGenOptions();
 
   const std::vector<std::string> &getNoBuiltinFuncs() const {
     return NoBuiltinFuncs;

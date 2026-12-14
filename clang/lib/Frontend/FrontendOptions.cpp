@@ -12,6 +12,31 @@
 
 using namespace clang;
 
+FrontendOptions::FrontendOptions()
+    : DisableFree(false), RelocatablePCH(false), ShowHelp(false),
+      ShowStats(false), AppendStats(false), ShowVersion(false),
+      FixWhatYouCan(false), FixOnlyWarnings(false), FixAndRecompile(false),
+      FixToTemporaries(false), SkipFunctionBodies(false),
+      UseGlobalModuleIndex(true), GenerateGlobalModuleIndex(true),
+      ASTDumpDecls(false), ASTDumpLookups(false),
+      BuildingImplicitModule(false), BuildingImplicitModuleUsesLock(true),
+      ModulesEmbedAllFiles(false), IncludeTimestamps(true),
+      UseTemporary(true), AllowPCMWithCompilerErrors(false),
+      ModulesShareFileManager(true), EmitSymbolGraph(false),
+      EmitExtensionSymbolGraphs(false),
+      EmitSymbolGraphSymbolLabelsForTesting(false),
+      EmitPrettySymbolGraphs(false), GenReducedBMI(false),
+      UseClangIRPipeline(false), ClangIRDisablePasses(false),
+      ClangIRDisableCIRVerifier(false), ClangIREnableIdiomRecognizer(false),
+      ClangIRCallConvLowering(true), ClangIRLibOptEnabled(false),
+      TimeTraceGranularity(500), TimeTraceVerbose(false) {}
+
+FrontendOptions::FrontendOptions(const FrontendOptions &) = default;
+FrontendOptions::FrontendOptions(FrontendOptions &&) = default;
+FrontendOptions &FrontendOptions::operator=(const FrontendOptions &) = default;
+FrontendOptions &FrontendOptions::operator=(FrontendOptions &&) = default;
+FrontendOptions::~FrontendOptions() = default;
+
 InputKind FrontendOptions::getInputKindForExtension(StringRef Extension) {
   return llvm::StringSwitch<InputKind>(Extension)
       .Cases({"ast", "pcm"},

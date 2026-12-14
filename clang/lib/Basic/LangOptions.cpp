@@ -24,6 +24,12 @@ LangOptions::LangOptions() : LangStd(LangStandard::lang_unspecified) {
 #include "clang/Basic/LangOptions.def"
 }
 
+LangOptions::LangOptions(const LangOptions &) = default;
+LangOptions::LangOptions(LangOptions &&) = default;
+LangOptions &LangOptions::operator=(const LangOptions &) = default;
+LangOptions &LangOptions::operator=(LangOptions &&) = default;
+LangOptions::~LangOptions() = default;
+
 void LangOptions::resetNonModularOptions() {
 #define LANGOPT(Name, Bits, Default, Compatibility, Description)               \
   if constexpr (CompatibilityKind::Compatibility == CompatibilityKind::Benign) \

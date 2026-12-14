@@ -642,6 +642,11 @@ public:
   std::string LiteralEncoding;
 
   LangOptions();
+  LangOptions(const LangOptions &);
+  LangOptions(LangOptions &&);
+  LangOptions &operator=(const LangOptions &);
+  LangOptions &operator=(LangOptions &&);
+  ~LangOptions();
 
   /// Set language defaults for the given input language and
   /// language standard in the given LangOptions object.

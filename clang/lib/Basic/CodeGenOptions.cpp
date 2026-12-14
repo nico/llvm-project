@@ -20,6 +20,12 @@ CodeGenOptions::CodeGenOptions() {
   RelocationModel = llvm::Reloc::PIC_;
 }
 
+CodeGenOptions::CodeGenOptions(const CodeGenOptions &) = default;
+CodeGenOptions::CodeGenOptions(CodeGenOptions &&) = default;
+CodeGenOptions &CodeGenOptions::operator=(const CodeGenOptions &) = default;
+CodeGenOptions &CodeGenOptions::operator=(CodeGenOptions &&) = default;
+CodeGenOptions::~CodeGenOptions() = default;
+
 void CodeGenOptions::resetNonModularOptions(StringRef ModuleFormat) {
   // FIXME: Replace with C++20 `using enum CodeGenOptions::CompatibilityKind`.
   using CK = CompatibilityKind;
