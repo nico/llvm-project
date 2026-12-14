@@ -5527,6 +5527,8 @@ ExprResult Sema::CreateBuiltinMatrixSubscriptExpr(Expr *Base, Expr *RowIdx,
 
 void Sema::CheckAddressOfNoDeref(const Expr *E) {
   ExpressionEvaluationContextRecord &LastRecord = ExprEvalContexts.back();
+  if (!LastRecord.PossibleDerefs || LastRecord.PossibleDerefs->empty())
+    return;
   const Expr *StrippedExpr = E->IgnoreParenImpCasts();
 
   // For expressions like `&(*s).b`, the base is recorded and what should be
@@ -5535,7 +5537,7 @@ void Sema::CheckAddressOfNoDeref(const Expr *E) {
   while ((Member = dyn_cast<MemberExpr>(StrippedExpr)) && !Member->isArrow())
     StrippedExpr = Member->getBase()->IgnoreParenImpCasts();
 
-  LastRecord.PossibleDerefs.erase(StrippedExpr);
+  LastRecord.PossibleDerefs->erase(StrippedExpr);
 }
 
 void Sema::CheckSubscriptAccessOfNoDeref(const ArraySubscriptExpr *E) {
@@ -5550,7 +5552,10 @@ void Sema::CheckSubscriptAccessOfNoDeref(const ArraySubscriptExpr *E) {
     return;
 
   if (ResultTy->hasAttr(attr::NoDeref)) {
-    LastRecord.PossibleDerefs.insert(E);
+    if (!LastRecord.PossibleDerefs)
+      LastRecord.PossibleDerefs =
+          std::make_unique<llvm::SmallPtrSet<const Expr *, 8>>();
+    LastRecord.PossibleDerefs->insert(E);
     return;
   }
 
@@ -5568,8 +5573,12 @@ void Sema::CheckSubscriptAccessOfNoDeref(const ArraySubscriptExpr *E) {
     Base = Member->getBase();
 
   if (const auto *Ptr = dyn_cast<PointerType>(Base->getType())) {
-    if (Ptr->getPointeeType()->hasAttr(attr::NoDeref))
-      LastRecord.PossibleDerefs.insert(E);
+    if (Ptr->getPointeeType()->hasAttr(attr::NoDeref)) {
+      if (!LastRecord.PossibleDerefs)
+        LastRecord.PossibleDerefs =
+            std::make_unique<llvm::SmallPtrSet<const Expr *, 8>>();
+      LastRecord.PossibleDerefs->insert(E);
+    }
   }
 }
 
@@ -7061,10 +7070,11 @@ ExprResult Sema::ActOnCallExpr(Scope *Scope, Expr *Fn, SourceLocation LParenLoc,
     // If we previously found that the id-expression of this call refers to a
     // consteval function but the call is dependent, we should not treat is an
     // an invalid immediate call.
-    if (auto *DRE = dyn_cast<DeclRefExpr>(Fn->IgnoreParens());
-        DRE && Call.get()->isValueDependent()) {
-      currentEvaluationContext().ReferenceToConsteval.erase(DRE);
-    }
+    if (auto &Refs = currentEvaluationContext().ReferenceToConsteval)
+      if (auto *DRE = dyn_cast<DeclRefExpr>(Fn->IgnoreParens());
+          DRE && Call.get()->isValueDependent()) {
+        Refs->erase(DRE);
+      }
   }
   return Call;
 }
@@ -17116,8 +17126,12 @@ ExprResult Sema::CreateBuiltinUnaryOp(SourceLocation OpLoc,
 
   if (Opc == UO_Deref && UO->getType()->hasAttr(attr::NoDeref) &&
       !isa<ArrayType>(UO->getType().getDesugaredType(Context)) &&
-      !isUnevaluatedContext())
-    ExprEvalContexts.back().PossibleDerefs.insert(UO);
+      !isUnevaluatedContext()) {
+    auto &PD = ExprEvalContexts.back().PossibleDerefs;
+    if (!PD)
+      PD = std::make_unique<llvm::SmallPtrSet<const Expr *, 8>>();
+    PD->insert(UO);
+  }
 
   // Convert the result back to a half vector.
   if (ConvertHalfVec)
@@ -18976,7 +18990,9 @@ const DeclRefExpr *CheckPossibleDeref(Sema &S, const Expr *PossibleDeref) {
 } // namespace
 
 void Sema::WarnOnPendingNoDerefs(ExpressionEvaluationContextRecord &Rec) {
-  for (const Expr *E : Rec.PossibleDerefs) {
+  if (!Rec.PossibleDerefs || Rec.PossibleDerefs->empty())
+    return;
+  for (const Expr *E : *Rec.PossibleDerefs) {
     const DeclRefExpr *DeclRef = CheckPossibleDeref(*this, E);
     if (DeclRef) {
       const ValueDecl *Decl = DeclRef->getDecl();
@@ -18988,7 +19004,7 @@ void Sema::WarnOnPendingNoDerefs(ExpressionEvaluationContextRecord &Rec) {
           << E->getSourceRange();
     }
   }
-  Rec.PossibleDerefs.clear();
+  Rec.PossibleDerefs->clear();
 }
 
 void Sema::CheckUnusedVolatileAssignment(Expr *E) {
@@ -19040,7 +19056,10 @@ static bool isImmediateEscalatingContext(const Sema &SemaRef) {
 static void recordImmediateConstantExpr(Sema &SemaRef, Expr *E) {
   assert(isImmediateEscalatingContext(SemaRef) &&
          "immediate constant expression cannot be immediate-escalating here");
-  SemaRef.ExprEvalContexts.back().ReferenceToConsteval.insert(E);
+  auto &Refs = SemaRef.ExprEvalContexts.back().ReferenceToConsteval;
+  if (!Refs)
+    Refs = std::make_unique<llvm::SmallPtrSet<Expr *, 4>>();
+  Refs->insert(E);
 }
 
 // An expression or conversion is 'manifestly constant-evaluated' if it is:
@@ -19066,10 +19085,11 @@ ExprResult Sema::CheckForImmediateInvocation(ExprResult E, FunctionDecl *Decl) {
   /// It's OK if this fails; we'll also remove this in
   /// HandleImmediateInvocations, but catching it here allows us to avoid
   /// walking the AST looking for it in simple cases.
-  if (auto *Call = dyn_cast<CallExpr>(E.get()->IgnoreImplicit()))
-    if (auto *DeclRef =
-            dyn_cast<DeclRefExpr>(Call->getCallee()->IgnoreImplicit()))
-      ExprEvalContexts.back().ReferenceToConsteval.erase(DeclRef);
+  if (auto &Refs = ExprEvalContexts.back().ReferenceToConsteval)
+    if (auto *Call = dyn_cast<CallExpr>(E.get()->IgnoreImplicit()))
+      if (auto *DeclRef =
+              dyn_cast<DeclRefExpr>(Call->getCallee()->IgnoreImplicit()))
+        Refs->erase(DeclRef);
 
   // C++23 [expr.const]/p16
   // An expression or conversion is immediate-escalating if it is not initially
@@ -19183,17 +19203,18 @@ static void EvaluateAndDiagnoseImmediateInvocation(
 
 static void RemoveNestedImmediateInvocation(
     Sema &SemaRef, Sema::ExpressionEvaluationContextRecord &Rec,
-    SmallVector<Sema::ImmediateInvocationCandidate, 4>::reverse_iterator It) {
+    SmallVectorImpl<Sema::ImmediateInvocationCandidate>::reverse_iterator It) {
   struct ComplexRemove : TreeTransform<ComplexRemove> {
     using Base = TreeTransform<ComplexRemove>;
-    llvm::SmallPtrSetImpl<Expr *> &DRSet;
-    SmallVector<Sema::ImmediateInvocationCandidate, 4> &IISet;
-    SmallVector<Sema::ImmediateInvocationCandidate, 4>::reverse_iterator
+    llvm::SmallPtrSetImpl<Expr *> *DRSet;
+    SmallVectorImpl<Sema::ImmediateInvocationCandidate> &IISet;
+    SmallVectorImpl<Sema::ImmediateInvocationCandidate>::reverse_iterator
         CurrentII;
-    ComplexRemove(Sema &SemaRef, llvm::SmallPtrSetImpl<Expr *> &DR,
-                  SmallVector<Sema::ImmediateInvocationCandidate, 4> &II,
-                  SmallVector<Sema::ImmediateInvocationCandidate,
-                              4>::reverse_iterator Current)
+    ComplexRemove(
+        Sema &SemaRef, llvm::SmallPtrSetImpl<Expr *> *DR,
+        SmallVectorImpl<Sema::ImmediateInvocationCandidate> &II,
+        SmallVectorImpl<Sema::ImmediateInvocationCandidate>::reverse_iterator
+            Current)
         : Base(SemaRef), DRSet(DR), IISet(II), CurrentII(Current) {}
     void RemoveImmediateInvocation(ConstantExpr* E) {
       auto It = std::find_if(CurrentII, IISet.rend(),
@@ -19220,7 +19241,8 @@ static void RemoveNestedImmediateInvocation(
     /// Base::TransfromCXXOperatorCallExpr doesn't traverse the callee so
     /// we need to remove its DeclRefExpr from the DRSet.
     ExprResult TransformCXXOperatorCallExpr(CXXOperatorCallExpr *E) {
-      DRSet.erase(cast<DeclRefExpr>(E->getCallee()->IgnoreImplicit()));
+      if (DRSet)
+        DRSet->erase(cast<DeclRefExpr>(E->getCallee()->IgnoreImplicit()));
       return Base::TransformCXXOperatorCallExpr(E);
     }
     /// Base::TransformUserDefinedLiteral doesn't preserve the
@@ -19250,7 +19272,8 @@ static void RemoveNestedImmediateInvocation(
       return Base::TransformInitializer(Init, NotCopyInit);
     }
     ExprResult TransformDeclRefExpr(DeclRefExpr *E) {
-      DRSet.erase(E);
+      if (DRSet)
+        DRSet->erase(E);
       return E;
     }
     ExprResult TransformLambdaExpr(LambdaExpr *E) {
@@ -19271,7 +19294,7 @@ static void RemoveNestedImmediateInvocation(
       return Res;
     }
     bool AllowSkippingFirstCXXConstructExpr = true;
-  } Transformer(SemaRef, Rec.ReferenceToConsteval,
+  } Transformer(SemaRef, Rec.ReferenceToConsteval.get(),
                 Rec.ImmediateInvocationCandidates, It);
 
   /// CXXConstructExpr with a single argument are getting skipped by
@@ -19317,8 +19340,8 @@ static void diagnoseInvalidImmediateConstantExpr(Sema &SemaRef, Expr *E) {
 static void
 HandleImmediateInvocations(Sema &SemaRef,
                            Sema::ExpressionEvaluationContextRecord &Rec) {
-  if ((Rec.ImmediateInvocationCandidates.size() == 0 &&
-       Rec.ReferenceToConsteval.size() == 0) ||
+  bool HasRefs = Rec.ReferenceToConsteval && !Rec.ReferenceToConsteval->empty();
+  if ((Rec.ImmediateInvocationCandidates.empty() && !HasRefs) ||
       Rec.isImmediateFunctionContext() || SemaRef.RebuildingImmediateInvocation)
     return;
 
@@ -19350,8 +19373,7 @@ HandleImmediateInvocations(Sema &SemaRef,
          It != Rec.ImmediateInvocationCandidates.rend(); It++)
       if (!It->getInt())
         RemoveNestedImmediateInvocation(SemaRef, Rec, It);
-  } else if (Rec.ImmediateInvocationCandidates.size() == 1 &&
-             Rec.ReferenceToConsteval.size()) {
+  } else if (Rec.ImmediateInvocationCandidates.size() == 1 && HasRefs) {
     struct SimpleRemove : DynamicRecursiveASTVisitor {
       llvm::SmallPtrSetImpl<Expr *> &DRSet;
       SimpleRemove(llvm::SmallPtrSetImpl<Expr *> &S) : DRSet(S) {}
@@ -19359,27 +19381,29 @@ HandleImmediateInvocations(Sema &SemaRef,
         DRSet.erase(E);
         return DRSet.size();
       }
-    } Visitor(Rec.ReferenceToConsteval);
+    } Visitor(*Rec.ReferenceToConsteval);
     Visitor.TraverseStmt(
         Rec.ImmediateInvocationCandidates.front().getPointer()->getSubExpr());
   }
   for (auto CE : Rec.ImmediateInvocationCandidates)
     if (!CE.getInt())
       EvaluateAndDiagnoseImmediateInvocation(SemaRef, CE);
-  for (Expr *E : Rec.ReferenceToConsteval) {
-    // If the expression is immediate escalating, it is not an error;
-    // The outer context itself becomes immediate and further errors,
-    // if any, will be handled by DiagnoseImmediateEscalatingReason.
-    if (cast<DeclRefExpr>(E)->isImmediateEscalating())
-      continue;
+  if (Rec.ReferenceToConsteval) {
+    for (Expr *E : *Rec.ReferenceToConsteval) {
+      // If the expression is immediate escalating, it is not an error;
+      // The outer context itself becomes immediate and further errors,
+      // if any, will be handled by DiagnoseImmediateEscalatingReason.
+      if (cast<DeclRefExpr>(E)->isImmediateEscalating())
+        continue;
 
-    // C++26 [expr.const.imm]p3:
-    //   An immediate-escalating expression shall appear only in an
-    //   immediate-escalating function.
-    if (Rec.InImmediateEscalatingFunctionContext)
-      SemaRef.MarkExpressionAsImmediateEscalating(E);
-    else
-      diagnoseInvalidImmediateConstantExpr(SemaRef, E);
+      // C++26 [expr.const.imm]p3:
+      //   An immediate-escalating expression shall appear only in an
+      //   immediate-escalating function.
+      if (Rec.InImmediateEscalatingFunctionContext)
+        SemaRef.MarkExpressionAsImmediateEscalating(E);
+      else
+        diagnoseInvalidImmediateConstantExpr(SemaRef, E);
+    }
   }
 }
 
@@ -19424,8 +19448,11 @@ void Sema::PopExpressionEvaluationContext() {
         Rec.ForRangeLifetimeExtendTemps);
   }
 
-  WarnOnPendingNoDerefs(Rec);
-  HandleImmediateInvocations(*this, Rec);
+  if (Rec.PossibleDerefs && !Rec.PossibleDerefs->empty())
+    WarnOnPendingNoDerefs(Rec);
+  if (!Rec.ImmediateInvocationCandidates.empty() ||
+      (Rec.ReferenceToConsteval && !Rec.ReferenceToConsteval->empty()))
+    HandleImmediateInvocations(*this, Rec);
 
   // Warn on any volatile-qualified simple-assignments that are not discarded-
   // value expressions nor unevaluated operands (those cases get removed from
@@ -19439,18 +19466,24 @@ void Sema::PopExpressionEvaluationContext() {
   // the expression in that context: they aren't relevant because they
   // will never be constructed.
   if (Rec.isUnevaluated() || Rec.isConstantEvaluated()) {
-    ExprCleanupObjects.erase(ExprCleanupObjects.begin() + Rec.NumCleanupObjects,
-                             ExprCleanupObjects.end());
+    if (ExprCleanupObjects.size() > Rec.NumCleanupObjects)
+      ExprCleanupObjects.erase(
+          ExprCleanupObjects.begin() + Rec.NumCleanupObjects,
+          ExprCleanupObjects.end());
     Cleanup = Rec.ParentCleanup;
-    CleanupVarDeclMarking();
-    std::swap(MaybeODRUseExprs, Rec.SavedMaybeODRUseExprs);
+    if (!MaybeODRUseExprs.empty())
+      CleanupVarDeclMarking();
+    if (!MaybeODRUseExprs.empty() || !Rec.SavedMaybeODRUseExprs.empty())
+      std::swap(MaybeODRUseExprs, Rec.SavedMaybeODRUseExprs);
   // Otherwise, merge the contexts together.
   } else {
     Cleanup.mergeFrom(Rec.ParentCleanup);
-    MaybeODRUseExprs.insert_range(Rec.SavedMaybeODRUseExprs);
+    if (!Rec.SavedMaybeODRUseExprs.empty())
+      MaybeODRUseExprs.insert_range(Rec.SavedMaybeODRUseExprs);
   }
 
-  DiagnoseMisalignedMembers();
+  if (!Rec.MisalignedMembers.empty())
+    DiagnoseMisalignedMembers();
 
   // Pop the current expression evaluation context off the stack.
   ExprEvalContexts.pop_back();
@@ -21290,6 +21323,8 @@ ExprResult Sema::ActOnArrayBound(ExprResult Bound) {
 }
 
 void Sema::CleanupVarDeclMarking() {
+  if (MaybeODRUseExprs.empty())
+    return;
   // Iterate through a local copy in case MarkVarDeclODRUsed makes a recursive
   // call.
   MaybeODRUseExprSet LocalMaybeODRUseExprs;

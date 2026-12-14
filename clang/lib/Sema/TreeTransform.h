@@ -9671,7 +9671,7 @@ StmtResult TreeTransform<Derived>::TransformCXXExpansionStmtPattern(
   // apply lifetime extension to the initializer of the range.
   ExprResult ExpansionInitializer;
   StmtResult Range;
-  SmallVector<MaterializeTemporaryExpr *, 8> LifetimeExtendTemps;
+  SmallVector<MaterializeTemporaryExpr *, 0> LifetimeExtendTemps;
   if (S->isDependent() || S->isIterating()) {
     EnterExpressionEvaluationContext ExprEvalCtx(
         SemaRef, SemaRef.currentEvaluationContext().Context);

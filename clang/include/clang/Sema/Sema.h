@@ -6988,7 +6988,7 @@ public:
 
     /// The lambdas that are present within this context, if it
     /// is indeed an unevaluated context.
-    SmallVector<LambdaExpr *, 2> Lambdas;
+    SmallVector<LambdaExpr *, 0> Lambdas;
 
     /// The declaration that provides context for lambda expressions
     /// and block literals if the normal declaration context does not
@@ -7002,36 +7002,36 @@ public:
 
     /// If we are processing a decltype type, a set of call expressions
     /// for which we have deferred checking the completeness of the return type.
-    SmallVector<CallExpr *, 8> DelayedDecltypeCalls;
+    SmallVector<CallExpr *, 0> DelayedDecltypeCalls;
 
     /// If we are processing a decltype type, a set of temporary binding
     /// expressions for which we have deferred checking the destructor.
-    SmallVector<CXXBindTemporaryExpr *, 8> DelayedDecltypeBinds;
+    SmallVector<CXXBindTemporaryExpr *, 0> DelayedDecltypeBinds;
 
-    llvm::SmallPtrSet<const Expr *, 8> PossibleDerefs;
+    std::unique_ptr<llvm::SmallPtrSet<const Expr *, 8>> PossibleDerefs;
 
     /// Expressions appearing as the LHS of a volatile assignment in this
     /// context. We produce a warning for these when popping the context if
     /// they are not discarded-value expressions nor unevaluated operands.
-    SmallVector<Expr *, 2> VolatileAssignmentLHSs;
+    SmallVector<Expr *, 0> VolatileAssignmentLHSs;
 
     /// Set of candidates for starting an immediate invocation.
-    llvm::SmallVector<ImmediateInvocationCandidate, 4>
+    llvm::SmallVector<ImmediateInvocationCandidate, 0>
         ImmediateInvocationCandidates;
 
     /// Set of DeclRefExprs referencing a consteval function when used in a
     /// context not already known to be immediately invoked.
-    llvm::SmallPtrSet<Expr *, 4> ReferenceToConsteval;
+    std::unique_ptr<llvm::SmallPtrSet<Expr *, 4>> ReferenceToConsteval;
 
     /// P2718R0 - Lifetime extension in range-based for loops.
     /// MaterializeTemporaryExprs in for-range-init expressions which need to
     /// extend lifetime. Add MaterializeTemporaryExpr* if the value of
     /// InLifetimeExtendingContext is true.
-    SmallVector<MaterializeTemporaryExpr *, 8> ForRangeLifetimeExtendTemps;
+    SmallVector<MaterializeTemporaryExpr *, 0> ForRangeLifetimeExtendTemps;
 
     /// Small set of gathered accesses to potentially misaligned members
     /// due to the packed attribute.
-    SmallVector<MisalignedMember, 4> MisalignedMembers;
+    SmallVector<MisalignedMember, 0> MisalignedMembers;
 
     /// \brief Describes whether we are in an expression constext which we have
     /// to handle differently.

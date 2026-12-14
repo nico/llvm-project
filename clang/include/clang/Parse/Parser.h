@@ -1766,7 +1766,7 @@ private:
   struct ForRangeInit {
     SourceLocation ColonLoc;
     ExprResult RangeExpr;
-    SmallVector<MaterializeTemporaryExpr *, 8> LifetimeExtendTemps;
+    SmallVector<MaterializeTemporaryExpr *, 0> LifetimeExtendTemps;
     CXXExpansionStmtDecl *ExpansionStmt = nullptr;
     bool ParsedForRangeDecl() { return !ColonLoc.isInvalid(); }
   };
