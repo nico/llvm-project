@@ -319,29 +319,38 @@ public:
 };
 
 //===----------------------------------------------------------------------===//
+/// Bucket entry for FoldingSetBase, storing the cached 32-bit hash alongside
+/// the node pointer so probing, growth, and erase avoid dereferencing
+/// non-matching nodes while keeping hash and pointer in the same cache line.
+struct FoldingSetBucket {
+  FoldingSetNode *Node;
+  uint32_t Hash;
+};
+
+//===----------------------------------------------------------------------===//
 /// Forward iterator for FoldingSet and ContextualFoldingSet.
 template <class T> class FoldingSetIterator : DebugEpochBase::HandleBase {
-  FoldingSetNode **Bucket = nullptr;
-  FoldingSetNode **End = nullptr;
+  FoldingSetBucket *Bucket = nullptr;
+  FoldingSetBucket *End = nullptr;
 
   void advance() {
     assert(isHandleInSync() && "invalid iterator access!");
     do
       ++Bucket;
-    while (Bucket != End && *Bucket == nullptr);
+    while (Bucket != End && Bucket->Node == nullptr);
   }
 
 public:
-  FoldingSetIterator(FoldingSetNode **Bucket, FoldingSetNode **End,
+  FoldingSetIterator(FoldingSetBucket *Bucket, FoldingSetBucket *End,
                      const DebugEpochBase *Epoch)
       : DebugEpochBase::HandleBase(Epoch), Bucket(Bucket), End(End) {
-    while (this->Bucket != this->End && *this->Bucket == nullptr)
+    while (this->Bucket != this->End && this->Bucket->Node == nullptr)
       ++this->Bucket;
   }
 
   T &operator*() const {
     assert(isHandleInSync() && "invalid iterator access!");
-    return *static_cast<T *>(*Bucket);
+    return *static_cast<T *>(Bucket->Node);
   }
 
   T *operator->() const { return &operator*(); }
@@ -370,8 +379,8 @@ public:
 /// the memory management and probing that does not depend on the node type.
 class FoldingSetBase : public DebugEpochBase {
 protected:
-  /// Array of node pointers; a null entry marks an empty slot.
-  FoldingSetNode **Buckets = nullptr;
+  /// Array of (Node, Hash) buckets; Hash == NotAHash (0) marks an empty slot.
+  FoldingSetBucket *Buckets = nullptr;
 
   /// Length of the Buckets array.  Always a power of 2.
   unsigned NumBuckets = 0;
@@ -423,11 +432,14 @@ protected:
                         MatchFn IsMatch) {
     assert(Hash != FoldingSetNodeIDRef::NotAHash && "Hash must be normalized");
     unsigned Mask = NumBuckets - 1;
-    for (unsigned I = Hash & Mask; Buckets[I]; I = (I + 1) & Mask) {
-      FoldingSetNode *N = Buckets[I];
-      if (N->getFoldingSetHash() == Hash && IsMatch(N)) {
-        Token = {};
-        return N;
+    for (unsigned I = Hash & Mask; uint32_t H = Buckets[I].Hash;
+         I = (I + 1) & Mask) {
+      if (H == Hash) {
+        FoldingSetNode *N = Buckets[I].Node;
+        if (IsMatch(N)) {
+          Token = {};
+          return N;
+        }
       }
     }
 

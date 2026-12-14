@@ -118,15 +118,15 @@ constexpr unsigned MinTableSize = 64;
 // (NumBuckets == 1) and allocate on first insert, since most sets are never
 // inserted into. insert() grows before placing a node, so the bucket is never
 // written.
-static FoldingSetNode *const EmptyBucket[1] = {};
+static const FoldingSetBucket EmptyBucket[1] = {{nullptr, 0}};
 
-static FoldingSetNode **emptyBuckets() {
-  return const_cast<FoldingSetNode **>(EmptyBucket);
+static FoldingSetBucket *emptyBuckets() {
+  return const_cast<FoldingSetBucket *>(EmptyBucket);
 }
 
-static FoldingSetNode **allocBuckets(unsigned N) {
-  return static_cast<FoldingSetNode **>(
-      safe_calloc(N, sizeof(FoldingSetNode *)));
+static FoldingSetBucket *allocBuckets(unsigned N) {
+  return static_cast<FoldingSetBucket *>(
+      safe_calloc(N, sizeof(FoldingSetBucket)));
 }
 
 FoldingSetBase::FoldingSetBase(unsigned Log2InitSize) {
@@ -172,18 +172,18 @@ void FoldingSetBase::clear() {
   // Stale hashes are unreachable, so only the occupancy needs resetting. Erase
   // leaves no tombstones, so an empty table is already all null.
   if (NumNodes)
-    memset(Buckets, 0, NumBuckets * sizeof(FoldingSetNode *));
+    memset(Buckets, 0, NumBuckets * sizeof(FoldingSetBucket));
   NumNodes = 0;
 }
 
 void FoldingSetBase::placeNode(FoldingSetNode *N, uint32_t Hash) {
   unsigned Mask = NumBuckets - 1;
   unsigned I = Hash & Mask;
-  while (Buckets[I]) {
-    assert(Buckets[I] != N && "Node already in the folding set");
+  while (Buckets[I].Hash) {
+    assert(Buckets[I].Node != N && "Node already in the folding set");
     I = (I + 1) & Mask;
   }
-  Buckets[I] = N;
+  Buckets[I] = {N, Hash};
   ++NumNodes;
 }
 
@@ -193,15 +193,16 @@ void FoldingSetBase::grow(unsigned MinNumBuckets) {
   assert(NewNumBuckets > NumBuckets && "Can't shrink a folding set");
 
   incrementEpoch();
-  FoldingSetNode **OldBuckets =
+  FoldingSetBucket *OldBuckets =
       std::exchange(Buckets, allocBuckets(NewNumBuckets));
   unsigned OldNumBuckets = std::exchange(NumBuckets, NewNumBuckets);
   NumNodes = 0;
-  for (unsigned I = 0; I != OldNumBuckets; ++I)
-    if (FoldingSetNode *N = OldBuckets[I])
-      placeNode(N, N->getFoldingSetHash());
-  if (OldNumBuckets > 1)
+  if (OldNumBuckets > 1) {
+    for (unsigned I = 0; I != OldNumBuckets; ++I)
+      if (uint32_t H = OldBuckets[I].Hash)
+        placeNode(OldBuckets[I].Node, H);
     free(OldBuckets);
+  }
 }
 
 void FoldingSetBase::reserve(unsigned N) {
@@ -229,24 +230,26 @@ bool FoldingSetBase::erase(FoldingSetNode *N) {
 
   unsigned Mask = NumBuckets - 1;
   unsigned I = Hash & Mask;
-  while (Buckets[I] != N) {
-    if (LLVM_UNLIKELY(!Buckets[I]))
+  for (;; I = (I + 1) & Mask) {
+    uint32_t H = Buckets[I].Hash;
+    if (LLVM_UNLIKELY(!H))
       return false; // Not in folding set.
-    I = (I + 1) & Mask;
+    if (H == Hash && Buckets[I].Node == N)
+      break;
   }
 
   incrementEpoch();
 
   // Knuth TAOCP 6.4 Algorithm R: walk forward sliding each following entry
   // whose probe path crosses the hole.
-  for (unsigned J = (I + 1) & Mask; Buckets[J]; J = (J + 1) & Mask) {
-    unsigned Ideal = Buckets[J]->getFoldingSetHash();
+  for (unsigned J = (I + 1) & Mask; uint32_t Ideal = Buckets[J].Hash;
+       J = (J + 1) & Mask) {
     if (((I - Ideal) & Mask) < ((J - Ideal) & Mask)) {
       Buckets[I] = Buckets[J];
       I = J;
     }
   }
-  Buckets[I] = nullptr;
+  Buckets[I] = {nullptr, FoldingSetNodeIDRef::NotAHash};
   N->setFoldingSetHash(FoldingSetNodeIDRef::NotAHash);
   --NumNodes;
   return true;
