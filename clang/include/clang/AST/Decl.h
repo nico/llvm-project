@@ -42,8 +42,6 @@
 #include "llvm/ADT/PointerUnion.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/iterator_range.h"
-#include "llvm/BinaryFormat/DXContainer.h"
-#include "llvm/Frontend/HLSL/HLSLRootSignature.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/TrailingObjects.h"
@@ -5490,46 +5488,6 @@ public:
 
   friend class ASTDeclReader;
   friend class ASTDeclWriter;
-};
-
-class HLSLRootSignatureDecl final
-    : public NamedDecl,
-      private llvm::TrailingObjects<HLSLRootSignatureDecl,
-                                    llvm::hlsl::rootsig::RootElement> {
-  friend TrailingObjects;
-
-  llvm::dxbc::RootSignatureVersion Version;
-
-  unsigned NumElems;
-
-  llvm::hlsl::rootsig::RootElement *getElems() { return getTrailingObjects(); }
-
-  const llvm::hlsl::rootsig::RootElement *getElems() const {
-    return getTrailingObjects();
-  }
-
-  HLSLRootSignatureDecl(DeclContext *DC, SourceLocation Loc, IdentifierInfo *ID,
-                        llvm::dxbc::RootSignatureVersion Version,
-                        unsigned NumElems);
-
-public:
-  static HLSLRootSignatureDecl *
-  Create(ASTContext &C, DeclContext *DC, SourceLocation Loc, IdentifierInfo *ID,
-         llvm::dxbc::RootSignatureVersion Version,
-         ArrayRef<llvm::hlsl::rootsig::RootElement> RootElements);
-
-  static HLSLRootSignatureDecl *CreateDeserialized(ASTContext &C,
-                                                   GlobalDeclID ID);
-
-  llvm::dxbc::RootSignatureVersion getVersion() const { return Version; }
-
-  ArrayRef<llvm::hlsl::rootsig::RootElement> getRootElements() const {
-    return {getElems(), NumElems};
-  }
-
-  // Implement isa/cast/dyncast/etc.
-  static bool classof(const Decl *D) { return classofKind(D->getKind()); }
-  static bool classofKind(Kind K) { return K == HLSLRootSignature; }
 };
 
 /// Insertion operator for diagnostics.  This allows sending NamedDecl's

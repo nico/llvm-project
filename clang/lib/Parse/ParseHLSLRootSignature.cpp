@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "clang/Parse/ParseHLSLRootSignature.h"
+#include "clang/AST/DeclHLSL.h"
 #include "clang/AST/ASTConsumer.h"
 #include "clang/Lex/LiteralSupport.h"
 #include "clang/Parse/Parser.h"
