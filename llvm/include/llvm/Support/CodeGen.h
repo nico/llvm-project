@@ -15,6 +15,7 @@
 #define LLVM_SUPPORT_CODEGEN_H
 
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Support/Compiler.h"
 #include <cstdint>
 #include <optional>
 
@@ -68,50 +69,12 @@ namespace llvm {
   /// Returns the "exception-model" module flag spelling for an
   /// ExceptionHandling value. Default, AIX, and ZOS have no spelling and return
   /// "".
-  inline StringRef getExceptionModelName(ExceptionHandling EH) {
-    switch (EH) {
-    case ExceptionHandling::None:
-      return "none";
-    case ExceptionHandling::DwarfCFI:
-      return "dwarf";
-    case ExceptionHandling::SjLj:
-      return "sjlj";
-    case ExceptionHandling::ARM:
-      return "arm";
-    case ExceptionHandling::WinEH:
-      return "wineh";
-    case ExceptionHandling::Wasm:
-      return "wasm";
-    case ExceptionHandling::Emscripten:
-      return "emscripten";
-    case ExceptionHandling::Default:
-    case ExceptionHandling::AIX:
-    case ExceptionHandling::ZOS:
-      break;
-    }
-    return "";
-  }
+  LLVM_ABI StringRef getExceptionModelName(ExceptionHandling EH);
 
   /// Parses the string spelling used by the "exception-model" IR module flag
   /// into an ExceptionHandling value, returning std::nullopt if it does not
   /// name a supported exception model.
-  inline std::optional<ExceptionHandling> parseExceptionModel(StringRef Name) {
-    if (Name == "none")
-      return ExceptionHandling::None;
-    if (Name == "dwarf")
-      return ExceptionHandling::DwarfCFI;
-    if (Name == "sjlj")
-      return ExceptionHandling::SjLj;
-    if (Name == "arm")
-      return ExceptionHandling::ARM;
-    if (Name == "wineh")
-      return ExceptionHandling::WinEH;
-    if (Name == "wasm")
-      return ExceptionHandling::Wasm;
-    if (Name == "emscripten")
-      return ExceptionHandling::Emscripten;
-    return std::nullopt;
-  }
+  LLVM_ABI std::optional<ExceptionHandling> parseExceptionModel(StringRef Name);
 
   /// The floating-point format used for the target's "long double" type.
   enum class LongDoubleFormat {
@@ -123,37 +86,12 @@ namespace llvm {
   };
 
   /// Returns the IR floating-point type name for a LongDoubleFormat.
-  inline StringRef getLongDoubleFormatName(LongDoubleFormat Format) {
-    switch (Format) {
-    case LongDoubleFormat::IEEEsingle:
-      return "float";
-    case LongDoubleFormat::IEEEdouble:
-      return "double";
-    case LongDoubleFormat::X87DoubleExtended:
-      return "x86_fp80";
-    case LongDoubleFormat::IEEEquad:
-      return "fp128";
-    case LongDoubleFormat::PPCDoubleDouble:
-      return "ppc_fp128";
-    }
-    return "";
-  }
+  LLVM_ABI StringRef getLongDoubleFormatName(LongDoubleFormat Format);
 
   /// Parses an IR floating-point type name into a LongDoubleFormat, returning
   /// std::nullopt if it does not name a supported long double format.
-  inline std::optional<LongDoubleFormat> parseLongDoubleFormat(StringRef Name) {
-    if (Name == "float")
-      return LongDoubleFormat::IEEEsingle;
-    if (Name == "double")
-      return LongDoubleFormat::IEEEdouble;
-    if (Name == "x86_fp80")
-      return LongDoubleFormat::X87DoubleExtended;
-    if (Name == "fp128")
-      return LongDoubleFormat::IEEEquad;
-    if (Name == "ppc_fp128")
-      return LongDoubleFormat::PPCDoubleDouble;
-    return std::nullopt;
-  }
+  LLVM_ABI std::optional<LongDoubleFormat>
+  parseLongDoubleFormat(StringRef Name);
 
   namespace FloatABI {
   enum ABIType {
@@ -164,27 +102,11 @@ namespace llvm {
 
   /// Parse the string spelling used by the "float-abi" IR module flag into an
   /// ABIType.
-  inline std::optional<ABIType> parseABIType(StringRef S) {
-    if (S == "soft")
-      return Soft;
-    if (S == "hard")
-      return Hard;
-    return std::nullopt;
-  }
+  LLVM_ABI std::optional<ABIType> parseABIType(StringRef S);
 
   /// Returns the string spelling used by the "float-abi" IR module flag for a
   /// Soft or Hard ABIType. Default has no spelling.
-  inline StringRef getABITypeName(ABIType ABI) {
-    switch (ABI) {
-    case Soft:
-      return "soft";
-    case Hard:
-      return "hard";
-    case Default:
-      break;
-    }
-    return "";
-  }
+  LLVM_ABI StringRef getABITypeName(ABIType ABI);
   } // namespace FloatABI
 
   /// The threading model to assume for lowering, e.g. of atomics.
@@ -195,25 +117,11 @@ namespace llvm {
 
   /// Parse the string spelling used by the "thread-model" IR module flag into a
   /// ThreadModel.
-  inline std::optional<ThreadModel> parseThreadModel(StringRef S) {
-    if (S == "posix")
-      return ThreadModel::POSIX;
-    if (S == "single")
-      return ThreadModel::Single;
-    return std::nullopt;
-  }
+  LLVM_ABI std::optional<ThreadModel> parseThreadModel(StringRef S);
 
   /// Returns the string spelling used by the "thread-model" IR module flag for
   /// a ThreadModel.
-  inline StringRef getThreadModelName(ThreadModel TM) {
-    switch (TM) {
-    case ThreadModel::POSIX:
-      return "posix";
-    case ThreadModel::Single:
-      return "single";
-    }
-    return "";
-  }
+  LLVM_ABI StringRef getThreadModelName(ThreadModel TM);
 
   /// Identify a debugger for "tuning" the debug info.
   ///
@@ -238,35 +146,11 @@ namespace llvm {
 
   /// Parse the string spelling used by the "debugger-tuning" IR module flag
   /// into a DebuggerKind.
-  inline std::optional<DebuggerKind> parseDebuggerTuning(StringRef S) {
-    if (S == "gdb")
-      return DebuggerKind::GDB;
-    if (S == "lldb")
-      return DebuggerKind::LLDB;
-    if (S == "sce")
-      return DebuggerKind::SCE;
-    if (S == "dbx")
-      return DebuggerKind::DBX;
-    return std::nullopt;
-  }
+  LLVM_ABI std::optional<DebuggerKind> parseDebuggerTuning(StringRef S);
 
   /// Returns the string spelling used by the "debugger-tuning" IR module flag
   /// for a DebuggerKind.
-  inline StringRef getDebuggerTuningName(DebuggerKind Tuning) {
-    switch (Tuning) {
-    case DebuggerKind::GDB:
-      return "gdb";
-    case DebuggerKind::LLDB:
-      return "lldb";
-    case DebuggerKind::SCE:
-      return "sce";
-    case DebuggerKind::DBX:
-      return "dbx";
-    case DebuggerKind::Default:
-      break;
-    }
-    return "";
-  }
+  LLVM_ABI StringRef getDebuggerTuningName(DebuggerKind Tuning);
 
   enum class EABI {
     Unknown,

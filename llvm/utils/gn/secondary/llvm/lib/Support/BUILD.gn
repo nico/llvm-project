@@ -66,6 +66,7 @@ static_library("Support") {
     "CachePruning.cpp",
     "Caching.cpp",
     "Chrono.cpp",
+    "CodeGen.cpp",
     "CodeGenCoverage.cpp",
     "CommandLine.cpp",
     "Compression.cpp",

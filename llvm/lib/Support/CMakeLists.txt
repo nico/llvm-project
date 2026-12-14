@@ -191,6 +191,7 @@ add_llvm_component_library(LLVMSupport
   circular_raw_ostream.cpp
   Chrono.cpp
   COM.cpp
+  CodeGen.cpp
   CodeGenCoverage.cpp
   CommandLine.cpp
   Compression.cpp
