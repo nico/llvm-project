@@ -105,7 +105,9 @@ bool Decl::isOutOfLine() const {
 
 TranslationUnitDecl::TranslationUnitDecl(ASTContext &ctx)
     : Decl(TranslationUnit, nullptr, SourceLocation()),
-      DeclContext(TranslationUnit), redeclarable_base(ctx, this), Ctx(ctx) {}
+      DeclContext(TranslationUnit), redeclarable_base(ctx, this), Ctx(ctx) {
+  CachedASTContext = &ctx;
+}
 
 //===----------------------------------------------------------------------===//
 // NamedDecl Implementation

@@ -1400,37 +1400,53 @@ bool DeclContext::isStdNamespace() const {
 }
 
 bool DeclContext::isDependentContext() const {
-  if (isFileContext())
-    return false;
-
-  if (isa<ClassTemplatePartialSpecializationDecl, CXXExpansionStmtDecl>(this))
-    return true;
-
-  if (const auto *Record = dyn_cast<CXXRecordDecl>(this)) {
-    if (Record->getDescribedClassTemplate())
-      return true;
-
-    if (Record->isDependentLambda())
-      return true;
-    if (Record->isNeverDependentLambda())
+  const DeclContext *DC = this;
+  while (DC) {
+    if (DC->isFileContext())
       return false;
-  }
 
-  if (const auto *Function = dyn_cast<FunctionDecl>(this)) {
-    if (Function->getDescribedFunctionTemplate())
+    if (isa<ClassTemplatePartialSpecializationDecl, CXXExpansionStmtDecl>(DC))
       return true;
 
-    // Friend function declarations are dependent if their *lexical*
-    // context is dependent.
-    if (cast<Decl>(this)->getFriendObjectKind())
-      return getLexicalParent()->isDependentContext();
+    if (const auto *Record = dyn_cast<CXXRecordDecl>(DC)) {
+      if (isa_and_present<ClassTemplateDecl *>(
+              Record->TemplateOrInstantiation))
+        return true;
+
+      if (Record->isDependentLambda())
+        return true;
+      if (Record->isNeverDependentLambda())
+        return false;
+
+      DC = Record->getDeclContext();
+      continue;
+    }
+
+    if (const auto *Function = dyn_cast<FunctionDecl>(DC)) {
+      if (auto *ND = dyn_cast_if_present<NamedDecl *>(
+              Function->TemplateOrSpecialization)) {
+        if (isa<FunctionTemplateDecl>(ND))
+          return true;
+      }
+
+      // Friend function declarations are dependent if their *lexical*
+      // context is dependent.
+      if (Function->getFriendObjectKind()) {
+        DC = Function->getLexicalDeclContext();
+        continue;
+      }
+
+      DC = Function->getDeclContext();
+      continue;
+    }
+
+    // FIXME: A variable template is a dependent context, but is not a
+    // DeclContext. A context within it (such as a lambda-expression)
+    // should be considered dependent.
+
+    DC = DC->getParent();
   }
-
-  // FIXME: A variable template is a dependent context, but is not a
-  // DeclContext. A context within it (such as a lambda-expression)
-  // should be considered dependent.
-
-  return getParent() && getParent()->isDependentContext();
+  return false;
 }
 
 bool DeclContext::isTransparentContext() const {
