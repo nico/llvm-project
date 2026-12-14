@@ -317,12 +317,17 @@ int llvm::TableGenMain(const char *argv0, MultiFileTableGenMainFn MainFn) {
   Timer.startTimer("Write output");
   if (int Ret = WriteOutput(argv0, OutputFilename, OutFiles.MainFile))
     return Ret;
-  for (auto [Suffix, Content] : OutFiles.AdditionalFiles) {
+  for (const auto &[Suffix, Content] : OutFiles.AdditionalFiles) {
     SmallString<128> Filename(OutputFilename);
     // TODO: Format using the split-file convention when writing to stdout?
     if (Filename != "-") {
-      sys::path::replace_extension(Filename, "");
-      Filename.append(Suffix);
+      if (sys::path::is_absolute(Suffix) || StringRef(Suffix).contains('/') ||
+          StringRef(Suffix).contains('\\')) {
+        Filename = Suffix;
+      } else {
+        sys::path::replace_extension(Filename, "");
+        Filename.append(Suffix);
+      }
     }
     if (int Ret = WriteOutput(argv0, Filename, Content))
       return Ret;

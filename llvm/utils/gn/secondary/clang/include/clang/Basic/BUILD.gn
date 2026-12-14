@@ -1,4 +1,5 @@
 import("//clang/utils/TableGen/clang_tablegen.gni")
+import("//llvm/utils/gn/build/compiled_action.gni")
 import("//llvm/utils/gn/build/write_cmake_config.gni")
 import("//llvm/version.gni")
 
@@ -35,74 +36,88 @@ diag_groups = [
   "Serialization",
   "Trap",
 ]
-foreach(diag_group, diag_groups) {
-  clang_tablegen("Diagnostic${diag_group}Kinds") {
-    args = [
-      "-gen-clang-diags-defs",
-      "-clang-component=${diag_group}",
-    ]
-    td_file = "Diagnostic.td"
-  }
-
-  clang_tablegen("Diagnostic${diag_group}Enums") {
-    args = [
-      "-gen-clang-diags-enums",
-      "-clang-component=${diag_group}",
-    ]
-    td_file = "Diagnostic.td"
-  }
-
-  clang_tablegen("Diagnostic${diag_group}CompatIDs") {
-    args = [
-      "-gen-clang-diags-compat-ids",
-      "-clang-component=${diag_group}",
-    ]
-    td_file = "Diagnostic.td"
-  }
-
-  clang_tablegen("Diagnostic${diag_group}Interface") {
-    args = [
-      "-gen-clang-diags-iface",
-      "-clang-component=${diag_group}",
-    ]
-    td_file = "Diagnostic.td"
-  }
+config("diags_all_config") {
+  visibility = [ ":diags_all" ]
+  include_dirs = [
+    target_gen_dir,
+    root_build_dir,
+  ]
 }
-group("diags_tablegen") {
-  # DiagnosticGroups, DiagnosticIndexName, DiagnosticStableIDs,
-  # DiagnosticAllCompatIDs are intentionally not part of this group.
-  # Much of clang depends on the DiagKinds.inc files transitively, but almost
-  # nothing needs DiagnosticGroups.inc, DiagnosticIndexName.inc,
-  # DiagnosticStableIDs.inc, or DiagnosticAllCompatIDs.inc.
-  public_deps = []
+
+compiled_action("diags_all") {
+  tool = "//clang/utils/TableGen:clang-tblgen"
+  td_file = "Diagnostic.td"
+  inputs = [ td_file ]
+  main_output = "$target_gen_dir/DiagnosticGroups.inc"
+  depfile = "$main_output.d"
+  outputs = [
+    main_output,
+    "$target_gen_dir/DiagnosticIndexName.inc",
+    "$target_gen_dir/DiagnosticStableIDs.inc",
+    "$target_gen_dir/DiagnosticAllCompatIDs.inc",
+  ]
   foreach(diag_group, diag_groups) {
-    public_deps += [
-      ":Diagnostic${diag_group}CompatIDs",
-      ":Diagnostic${diag_group}Enums",
-      ":Diagnostic${diag_group}Interface",
-      ":Diagnostic${diag_group}Kinds",
+    outputs += [
+      "$target_gen_dir/Diagnostic${diag_group}CompatIDs.inc",
+      "$target_gen_dir/Diagnostic${diag_group}Enums.inc",
+      "$target_gen_dir/Diagnostic${diag_group}Interface.inc",
+      "$target_gen_dir/Diagnostic${diag_group}Kinds.inc",
     ]
+  }
+  rebased_td = rebase_path(td_file, root_build_dir)
+  args = [
+    "--write-if-changed",
+    "-I",
+    rebase_path("//clang/include", root_build_dir),
+    "-I",
+    rebase_path("//llvm/include", root_build_dir),
+    "-I",
+    get_path_info(rebased_td, "dir"),
+    "-d",
+    rebase_path(depfile, root_build_dir),
+    "-o",
+    rebase_path(main_output, root_build_dir),
+    rebased_td,
+    "-gen-clang-diags-all",
+    "-clang-diags-output-dir=" + rebase_path(target_gen_dir, root_build_dir),
+    "-clang-components=" + string_join(",", diag_groups),
+  ]
+  public_configs = [ ":diags_all_config" ]
+}
+
+foreach(diag_group, diag_groups) {
+  group("Diagnostic${diag_group}Kinds") {
+    public_deps = [ ":diags_all" ]
+  }
+  group("Diagnostic${diag_group}Enums") {
+    public_deps = [ ":diags_all" ]
+  }
+  group("Diagnostic${diag_group}CompatIDs") {
+    public_deps = [ ":diags_all" ]
+  }
+  group("Diagnostic${diag_group}Interface") {
+    public_deps = [ ":diags_all" ]
   }
 }
 
-clang_tablegen("DiagnosticGroups") {
-  args = [ "-gen-clang-diag-groups" ]
-  td_file = "Diagnostic.td"
+group("diags_tablegen") {
+  public_deps = [ ":diags_all" ]
 }
 
-clang_tablegen("DiagnosticIndexName") {
-  args = [ "-gen-clang-diags-index-name" ]
-  td_file = "Diagnostic.td"
+group("DiagnosticGroups") {
+  public_deps = [ ":diags_all" ]
 }
 
-clang_tablegen("DiagnosticStableIDs") {
-  args = [ "-gen-clang-diags-stable-ids" ]
-  td_file = "Diagnostic.td"
+group("DiagnosticIndexName") {
+  public_deps = [ ":diags_all" ]
 }
 
-clang_tablegen("DiagnosticAllCompatIDs") {
-  args = [ "-gen-clang-diags-compat-ids" ]
-  td_file = "Diagnostic.td"
+group("DiagnosticStableIDs") {
+  public_deps = [ ":diags_all" ]
+}
+
+group("DiagnosticAllCompatIDs") {
+  public_deps = [ ":diags_all" ]
 }
 
 # Attributes

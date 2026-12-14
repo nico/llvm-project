@@ -24,8 +24,9 @@ class RecordKeeper;
 struct TableGenOutputFiles {
   std::string MainFile;
 
-  // Translates additional output file names to their contents.
-  std::map<StringRef, std::string> AdditionalFiles;
+  // Translates additional output file suffixes (or explicit paths) to their
+  // contents.
+  std::map<std::string, std::string, std::less<>> AdditionalFiles;
 };
 
 /// Returns true on error, false otherwise.

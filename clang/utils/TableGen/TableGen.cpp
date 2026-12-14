@@ -58,6 +58,7 @@ enum ActionType {
   GenClangDiagsIndexName,
   GenClangDiagsStableIDs,
   GenClangDiagsInterface,
+  GenClangDiagsAll,
   GenClangCommentNodes,
   GenClangDeclNodes,
   GenClangStmtNodes,
@@ -214,6 +215,8 @@ cl::opt<ActionType> Action(
                    "Generate Clang diagnostic stable IDs"),
         clEnumValN(GenClangDiagsInterface, "gen-clang-diags-iface",
                    "Generate Clang diagnostic interface headers"),
+        clEnumValN(GenClangDiagsAll, "gen-clang-diags-all",
+                   "Generate all Clang diagnostic .inc files in one pass"),
         clEnumValN(GenClangBasicReader, "gen-clang-basic-reader",
                    "Generate Clang BasicReader classes"),
         clEnumValN(GenClangBasicWriter, "gen-clang-basic-writer",
@@ -380,6 +383,16 @@ ClangComponent("clang-component",
                cl::desc("Only use warnings from specified component"),
                cl::value_desc("component"), cl::Hidden);
 
+cl::list<std::string> ClangComponents(
+    "clang-components", cl::CommaSeparated,
+    cl::desc("Components to emit for -gen-clang-diags-all"),
+    cl::value_desc("comp1,comp2,..."), cl::Hidden);
+
+cl::opt<std::string> ClangDiagsOutputDir(
+    "clang-diags-output-dir",
+    cl::desc("Output directory for additional files in -gen-clang-diags-all"),
+    cl::value_desc("dir"), cl::Hidden);
+
 bool ClangTableGenMain(raw_ostream &OS, const RecordKeeper &Records) {
   switch (Action) {
   case PrintRecords:
@@ -487,6 +500,8 @@ bool ClangTableGenMain(raw_ostream &OS, const RecordKeeper &Records) {
   case GenClangDiagsInterface:
     EmitClangDiagsInterface(OS, ClangComponent);
     break;
+  case GenClangDiagsAll:
+    llvm_unreachable("Handled in ClangMultiFileTableGenMain");
   case GenClangCommentNodes:
     EmitClangASTNodes(Records, OS, CommentNodeClassName, "");
     break;
@@ -703,6 +718,46 @@ bool ClangTableGenMain(raw_ostream &OS, const RecordKeeper &Records) {
 
   return false;
 }
+bool ClangMultiFileTableGenMain(TableGenOutputFiles &OutFiles,
+                                const RecordKeeper &Records) {
+  if (Action == GenClangDiagsAll) {
+    auto EmitTo = [&](const std::string &Filename, auto &&Fn) {
+      std::string S;
+      raw_string_ostream OS(S);
+      Fn(OS);
+      OutFiles.AdditionalFiles.emplace(Filename, std::move(S));
+    };
+    {
+      raw_string_ostream OS(OutFiles.MainFile);
+      EmitClangDiagGroups(Records, OS);
+    }
+    std::string Prefix =
+        ClangDiagsOutputDir.empty() ? "./" : (ClangDiagsOutputDir + "/");
+    EmitTo(Prefix + "DiagnosticIndexName.inc",
+           [&](raw_ostream &OS) { EmitClangDiagsIndexName(Records, OS); });
+    EmitTo(Prefix + "DiagnosticStableIDs.inc",
+           [&](raw_ostream &OS) { EmitClangDiagsStableIDs(Records, OS); });
+    EmitTo(Prefix + "DiagnosticAllCompatIDs.inc",
+           [&](raw_ostream &OS) { EmitClangDiagsCompatIDs(Records, OS, ""); });
+    for (const std::string &Comp : ClangComponents) {
+      EmitTo(Prefix + "Diagnostic" + Comp + "Kinds.inc", [&](raw_ostream &OS) {
+        EmitClangDiagsDefs(Records, OS, Comp);
+      });
+      EmitTo(Prefix + "Diagnostic" + Comp + "Enums.inc", [&](raw_ostream &OS) {
+        EmitClangDiagsEnums(Records, OS, Comp);
+      });
+      EmitTo(Prefix + "Diagnostic" + Comp + "CompatIDs.inc",
+             [&](raw_ostream &OS) {
+               EmitClangDiagsCompatIDs(Records, OS, Comp);
+             });
+      EmitTo(Prefix + "Diagnostic" + Comp + "Interface.inc",
+             [&](raw_ostream &OS) { EmitClangDiagsInterface(OS, Comp); });
+    }
+    return false;
+  }
+  raw_string_ostream OS(OutFiles.MainFile);
+  return ClangTableGenMain(OS, Records);
+}
 }
 
 int main(int argc, char **argv) {
@@ -712,7 +767,8 @@ int main(int argc, char **argv) {
 
   llvm_shutdown_obj Y;
 
-  return TableGenMain(argv[0], &ClangTableGenMain);
+  return TableGenMain(argv[0], MultiFileTableGenMainFn(
+                                   &ClangMultiFileTableGenMain));
 }
 
 #ifdef __has_feature
