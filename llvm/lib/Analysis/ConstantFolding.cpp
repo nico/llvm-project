@@ -55,6 +55,7 @@
 #include "llvm/IR/Value.h"
 #include "llvm/Support/CRC.h"
 #include "llvm/Support/Casting.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/FPFold.h"
 #include "llvm/Support/KnownBits.h"
