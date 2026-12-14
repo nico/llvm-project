@@ -1879,27 +1879,10 @@ public:
   /// Set supported OpenCL extensions and optional core features.
   virtual void setSupportedOpenCLOpts() {}
 
-  virtual void supportAllOpenCLOpts(bool V = true) {
-#define OPENCLEXTNAME(Ext)                                                     \
-  setFeatureEnabled(getTargetOpts().OpenCLFeaturesMap, #Ext, V);
-#include "clang/Basic/OpenCLExtensions.def"
-  }
+  virtual void supportAllOpenCLOpts(bool V = true);
 
   /// Set supported OpenCL extensions as written on command line
-  virtual void setCommandLineOpenCLOpts() {
-    for (const auto &Ext : getTargetOpts().OpenCLExtensionsAsWritten) {
-      bool IsPrefixed = (Ext[0] == '+' || Ext[0] == '-');
-      std::string Name = IsPrefixed ? Ext.substr(1) : Ext;
-      bool V = IsPrefixed ? Ext[0] == '+' : true;
-
-      if (Name == "all") {
-        supportAllOpenCLOpts(V);
-        continue;
-      }
-
-      getTargetOpts().OpenCLFeaturesMap[Name] = V;
-    }
-  }
+  virtual void setCommandLineOpenCLOpts();
 
   /// Set features that depend on other features.
   virtual void setDependentOpenCLOpts();

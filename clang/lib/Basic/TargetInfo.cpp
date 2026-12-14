@@ -683,6 +683,27 @@ bool TargetInfo::areDefaultedSMFStillPOD(const LangOptions &LangOpts) const {
   return !LangOpts.isCompatibleWith(LangOptions::ClangABI::Ver15);
 }
 
+void TargetInfo::supportAllOpenCLOpts(bool V) {
+#define OPENCLEXTNAME(Ext)                                                     \
+  setFeatureEnabled(getTargetOpts().OpenCLFeaturesMap, #Ext, V);
+#include "clang/Basic/OpenCLExtensions.def"
+}
+
+void TargetInfo::setCommandLineOpenCLOpts() {
+  for (const auto &Ext : getTargetOpts().OpenCLExtensionsAsWritten) {
+    bool IsPrefixed = (Ext[0] == '+' || Ext[0] == '-');
+    std::string Name = IsPrefixed ? Ext.substr(1) : Ext;
+    bool V = IsPrefixed ? Ext[0] == '+' : true;
+
+    if (Name == "all") {
+      supportAllOpenCLOpts(V);
+      continue;
+    }
+
+    getTargetOpts().OpenCLFeaturesMap[Name] = V;
+  }
+}
+
 void TargetInfo::setDependentOpenCLOpts() {
   auto &Opts = getSupportedOpenCLOpts();
   if (!hasFeatureEnabled(Opts, "cl_khr_fp64") ||
