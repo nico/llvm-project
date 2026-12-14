@@ -6868,7 +6868,9 @@ ExprResult Sema::MaybeBindToTemporary(Expr *E) {
   CXXBindTemporaryExpr *Bind = CXXBindTemporaryExpr::Create(Context, Temp, E);
 
   if (IsDecltype)
-    ExprEvalContexts.back().DelayedDecltypeBinds.push_back(Bind);
+    ExprEvalContexts.back()
+        .getOrCreateRare(CachedExprEvalRareData)
+        .DelayedDecltypeBinds.push_back(Bind);
 
   return Bind;
 }
@@ -6997,42 +6999,47 @@ ExprResult Sema::ActOnDecltypeExpression(Expr *E) {
     return E;
 
   // Perform the semantic checks we delayed until this point.
-  for (unsigned I = 0, N = ExprEvalContexts.back().DelayedDecltypeCalls.size();
-       I != N; ++I) {
-    CallExpr *Call = ExprEvalContexts.back().DelayedDecltypeCalls[I];
-    if (Call == TopCall)
-      continue;
+  if (ExprEvalContexts.back().Rare) {
+    for (unsigned I = 0,
+                  N = ExprEvalContexts.back().Rare->DelayedDecltypeCalls.size();
+         I != N; ++I) {
+      CallExpr *Call = ExprEvalContexts.back().Rare->DelayedDecltypeCalls[I];
+      if (Call == TopCall)
+        continue;
 
-    if (CheckCallReturnType(Call->getCallReturnType(Context),
-                            Call->getBeginLoc(), Call, Call->getDirectCallee()))
-      return ExprError();
-  }
+      if (CheckCallReturnType(Call->getCallReturnType(Context),
+                              Call->getBeginLoc(), Call,
+                              Call->getDirectCallee()))
+        return ExprError();
+    }
 
-  // Now all relevant types are complete, check the destructors are accessible
-  // and non-deleted, and annotate them on the temporaries.
-  for (unsigned I = 0, N = ExprEvalContexts.back().DelayedDecltypeBinds.size();
-       I != N; ++I) {
-    CXXBindTemporaryExpr *Bind =
-      ExprEvalContexts.back().DelayedDecltypeBinds[I];
-    if (Bind == TopBind)
-      continue;
+    // Now all relevant types are complete, check the destructors are accessible
+    // and non-deleted, and annotate them on the temporaries.
+    for (unsigned I = 0,
+                  N = ExprEvalContexts.back().Rare->DelayedDecltypeBinds.size();
+         I != N; ++I) {
+      CXXBindTemporaryExpr *Bind =
+          ExprEvalContexts.back().Rare->DelayedDecltypeBinds[I];
+      if (Bind == TopBind)
+        continue;
 
-    CXXTemporary *Temp = Bind->getTemporary();
+      CXXTemporary *Temp = Bind->getTemporary();
 
-    CXXRecordDecl *RD =
-      Bind->getType()->getBaseElementTypeUnsafe()->getAsCXXRecordDecl();
-    CXXDestructorDecl *Destructor = LookupDestructor(RD);
-    Temp->setDestructor(Destructor);
+      CXXRecordDecl *RD =
+          Bind->getType()->getBaseElementTypeUnsafe()->getAsCXXRecordDecl();
+      CXXDestructorDecl *Destructor = LookupDestructor(RD);
+      Temp->setDestructor(Destructor);
 
-    MarkFunctionReferenced(Bind->getExprLoc(), Destructor);
-    CheckDestructorAccess(Bind->getExprLoc(), Destructor,
-                          PDiag(diag::err_access_dtor_temp)
-                            << Bind->getType());
-    if (DiagnoseUseOfDecl(Destructor, Bind->getExprLoc()))
-      return ExprError();
+      MarkFunctionReferenced(Bind->getExprLoc(), Destructor);
+      CheckDestructorAccess(Bind->getExprLoc(), Destructor,
+                            PDiag(diag::err_access_dtor_temp)
+                                << Bind->getType());
+      if (DiagnoseUseOfDecl(Destructor, Bind->getExprLoc()))
+        return ExprError();
 
-    // We need a cleanup, but we don't need to remember the temporary.
-    Cleanup.setExprNeedsCleanups(true);
+      // We need a cleanup, but we don't need to remember the temporary.
+      Cleanup.setExprNeedsCleanups(true);
+    }
   }
 
   // Possibly strip off the top CXXBindTemporaryExpr.

@@ -5527,7 +5527,7 @@ ExprResult Sema::CreateBuiltinMatrixSubscriptExpr(Expr *Base, Expr *RowIdx,
 
 void Sema::CheckAddressOfNoDeref(const Expr *E) {
   ExpressionEvaluationContextRecord &LastRecord = ExprEvalContexts.back();
-  if (!LastRecord.PossibleDerefs || LastRecord.PossibleDerefs->empty())
+  if (!LastRecord.Rare || LastRecord.Rare->PossibleDerefs.empty())
     return;
   const Expr *StrippedExpr = E->IgnoreParenImpCasts();
 
@@ -5537,7 +5537,7 @@ void Sema::CheckAddressOfNoDeref(const Expr *E) {
   while ((Member = dyn_cast<MemberExpr>(StrippedExpr)) && !Member->isArrow())
     StrippedExpr = Member->getBase()->IgnoreParenImpCasts();
 
-  LastRecord.PossibleDerefs->erase(StrippedExpr);
+  LastRecord.Rare->PossibleDerefs.erase(StrippedExpr);
 }
 
 void Sema::CheckSubscriptAccessOfNoDeref(const ArraySubscriptExpr *E) {
@@ -5552,10 +5552,7 @@ void Sema::CheckSubscriptAccessOfNoDeref(const ArraySubscriptExpr *E) {
     return;
 
   if (ResultTy->hasAttr(attr::NoDeref)) {
-    if (!LastRecord.PossibleDerefs)
-      LastRecord.PossibleDerefs =
-          std::make_unique<llvm::SmallPtrSet<const Expr *, 8>>();
-    LastRecord.PossibleDerefs->insert(E);
+    LastRecord.getOrCreateRare(CachedExprEvalRareData).PossibleDerefs.insert(E);
     return;
   }
 
@@ -5574,10 +5571,8 @@ void Sema::CheckSubscriptAccessOfNoDeref(const ArraySubscriptExpr *E) {
 
   if (const auto *Ptr = dyn_cast<PointerType>(Base->getType())) {
     if (Ptr->getPointeeType()->hasAttr(attr::NoDeref)) {
-      if (!LastRecord.PossibleDerefs)
-        LastRecord.PossibleDerefs =
-            std::make_unique<llvm::SmallPtrSet<const Expr *, 8>>();
-      LastRecord.PossibleDerefs->insert(E);
+      LastRecord.getOrCreateRare(CachedExprEvalRareData)
+          .PossibleDerefs.insert(E);
     }
   }
 }
@@ -7070,10 +7065,11 @@ ExprResult Sema::ActOnCallExpr(Scope *Scope, Expr *Fn, SourceLocation LParenLoc,
     // If we previously found that the id-expression of this call refers to a
     // consteval function but the call is dependent, we should not treat is an
     // an invalid immediate call.
-    if (auto &Refs = currentEvaluationContext().ReferenceToConsteval)
+    if (auto &Rare = currentEvaluationContext().Rare;
+        Rare && !Rare->ReferenceToConsteval.empty())
       if (auto *DRE = dyn_cast<DeclRefExpr>(Fn->IgnoreParens());
           DRE && Call.get()->isValueDependent()) {
-        Refs->erase(DRE);
+        Rare->ReferenceToConsteval.erase(DRE);
       }
   }
   return Call;
@@ -15191,7 +15187,9 @@ QualType Sema::CheckAssignmentOperands(Expr *LHSExpr, ExprResult &RHS,
       //   A simple-assignment whose left operand is of a volatile-qualified
       //   type is deprecated unless the assignment is either a discarded-value
       //   expression or an unevaluated operand
-      ExprEvalContexts.back().VolatileAssignmentLHSs.push_back(LHSExpr);
+      ExprEvalContexts.back()
+          .getOrCreateRare(CachedExprEvalRareData)
+          .VolatileAssignmentLHSs.push_back(LHSExpr);
     }
   }
 
@@ -17127,10 +17125,9 @@ ExprResult Sema::CreateBuiltinUnaryOp(SourceLocation OpLoc,
   if (Opc == UO_Deref && UO->getType()->hasAttr(attr::NoDeref) &&
       !isa<ArrayType>(UO->getType().getDesugaredType(Context)) &&
       !isUnevaluatedContext()) {
-    auto &PD = ExprEvalContexts.back().PossibleDerefs;
-    if (!PD)
-      PD = std::make_unique<llvm::SmallPtrSet<const Expr *, 8>>();
-    PD->insert(UO);
+    ExprEvalContexts.back()
+        .getOrCreateRare(CachedExprEvalRareData)
+        .PossibleDerefs.insert(UO);
   }
 
   // Convert the result back to a half vector.
@@ -18900,8 +18897,10 @@ Sema::PushExpressionEvaluationContext(
       Prev.InImmediateEscalatingFunctionContext;
 
   Cleanup.reset();
-  if (!MaybeODRUseExprs.empty())
-    std::swap(MaybeODRUseExprs, ExprEvalContexts.back().SavedMaybeODRUseExprs);
+  if (LLVM_UNLIKELY(!MaybeODRUseExprs.empty()))
+    std::swap(MaybeODRUseExprs, ExprEvalContexts.back()
+                                    .getOrCreateRare(CachedExprEvalRareData)
+                                    .SavedMaybeODRUseExprs);
 }
 
 void
@@ -18990,9 +18989,9 @@ const DeclRefExpr *CheckPossibleDeref(Sema &S, const Expr *PossibleDeref) {
 } // namespace
 
 void Sema::WarnOnPendingNoDerefs(ExpressionEvaluationContextRecord &Rec) {
-  if (!Rec.PossibleDerefs || Rec.PossibleDerefs->empty())
+  if (!Rec.Rare || Rec.Rare->PossibleDerefs.empty())
     return;
-  for (const Expr *E : *Rec.PossibleDerefs) {
+  for (const Expr *E : Rec.Rare->PossibleDerefs) {
     const DeclRefExpr *DeclRef = CheckPossibleDeref(*this, E);
     if (DeclRef) {
       const ValueDecl *Decl = DeclRef->getDecl();
@@ -19004,7 +19003,7 @@ void Sema::WarnOnPendingNoDerefs(ExpressionEvaluationContextRecord &Rec) {
           << E->getSourceRange();
     }
   }
-  Rec.PossibleDerefs->clear();
+  Rec.Rare->PossibleDerefs.clear();
 }
 
 void Sema::CheckUnusedVolatileAssignment(Expr *E) {
@@ -19016,8 +19015,8 @@ void Sema::CheckUnusedVolatileAssignment(Expr *E) {
   // drives a deprecation warning so doesn't affect conformance.
   if (auto *BO = dyn_cast<BinaryOperator>(E->IgnoreParenImpCasts())) {
     if (BO->getOpcode() == BO_Assign) {
-      auto &LHSs = ExprEvalContexts.back().VolatileAssignmentLHSs;
-      llvm::erase(LHSs, BO->getLHS());
+      if (auto &Rare = ExprEvalContexts.back().Rare)
+        llvm::erase(Rare->VolatileAssignmentLHSs, BO->getLHS());
     }
   }
 }
@@ -19056,10 +19055,9 @@ static bool isImmediateEscalatingContext(const Sema &SemaRef) {
 static void recordImmediateConstantExpr(Sema &SemaRef, Expr *E) {
   assert(isImmediateEscalatingContext(SemaRef) &&
          "immediate constant expression cannot be immediate-escalating here");
-  auto &Refs = SemaRef.ExprEvalContexts.back().ReferenceToConsteval;
-  if (!Refs)
-    Refs = std::make_unique<llvm::SmallPtrSet<Expr *, 4>>();
-  Refs->insert(E);
+  SemaRef.ExprEvalContexts.back()
+      .getOrCreateRare(SemaRef.CachedExprEvalRareData)
+      .ReferenceToConsteval.insert(E);
 }
 
 // An expression or conversion is 'manifestly constant-evaluated' if it is:
@@ -19085,11 +19083,12 @@ ExprResult Sema::CheckForImmediateInvocation(ExprResult E, FunctionDecl *Decl) {
   /// It's OK if this fails; we'll also remove this in
   /// HandleImmediateInvocations, but catching it here allows us to avoid
   /// walking the AST looking for it in simple cases.
-  if (auto &Refs = ExprEvalContexts.back().ReferenceToConsteval)
+  if (auto &Rare = ExprEvalContexts.back().Rare;
+      Rare && !Rare->ReferenceToConsteval.empty())
     if (auto *Call = dyn_cast<CallExpr>(E.get()->IgnoreImplicit()))
       if (auto *DeclRef =
               dyn_cast<DeclRefExpr>(Call->getCallee()->IgnoreImplicit()))
-        Refs->erase(DeclRef);
+        Rare->ReferenceToConsteval.erase(DeclRef);
 
   // C++23 [expr.const]/p16
   // An expression or conversion is immediate-escalating if it is not initially
@@ -19146,7 +19145,9 @@ ExprResult Sema::CheckForImmediateInvocation(ExprResult E, FunctionDecl *Decl) {
   /// Value-dependent constant expressions should not be immediately
   /// evaluated until they are instantiated.
   if (!Res->isValueDependent())
-    ExprEvalContexts.back().ImmediateInvocationCandidates.emplace_back(Res, 0);
+    ExprEvalContexts.back()
+        .getOrCreateRare(CachedExprEvalRareData)
+        .ImmediateInvocationCandidates.emplace_back(Res, 0);
   return Res;
 }
 
@@ -19294,8 +19295,8 @@ static void RemoveNestedImmediateInvocation(
       return Res;
     }
     bool AllowSkippingFirstCXXConstructExpr = true;
-  } Transformer(SemaRef, Rec.ReferenceToConsteval.get(),
-                Rec.ImmediateInvocationCandidates, It);
+  } Transformer(SemaRef, &Rec.Rare->ReferenceToConsteval,
+                Rec.Rare->ImmediateInvocationCandidates, It);
 
   /// CXXConstructExpr with a single argument are getting skipped by
   /// TreeTransform in some situtation because they could be implicit. This
@@ -19340,8 +19341,11 @@ static void diagnoseInvalidImmediateConstantExpr(Sema &SemaRef, Expr *E) {
 static void
 HandleImmediateInvocations(Sema &SemaRef,
                            Sema::ExpressionEvaluationContextRecord &Rec) {
-  bool HasRefs = Rec.ReferenceToConsteval && !Rec.ReferenceToConsteval->empty();
-  if ((Rec.ImmediateInvocationCandidates.empty() && !HasRefs) ||
+  if (!Rec.Rare)
+    return;
+  auto &Rare = *Rec.Rare;
+  bool HasRefs = !Rare.ReferenceToConsteval.empty();
+  if ((Rare.ImmediateInvocationCandidates.empty() && !HasRefs) ||
       Rec.isImmediateFunctionContext() || SemaRef.RebuildingImmediateInvocation)
     return;
 
@@ -19358,7 +19362,7 @@ HandleImmediateInvocations(Sema &SemaRef,
   /// ImmediateInvocationCandidates in order to avoid duplicate diagnostics.
   /// Otherwise we only need to remove ReferenceToConsteval in the immediate
   /// invocation.
-  if (Rec.ImmediateInvocationCandidates.size() > 1 ||
+  if (Rare.ImmediateInvocationCandidates.size() > 1 ||
       !SemaRef.FailedImmediateInvocations.empty()) {
 
     /// Prevent sema calls during the tree transform from adding pointers that
@@ -19369,11 +19373,11 @@ HandleImmediateInvocations(Sema &SemaRef,
     /// Prevent diagnostic during tree transfrom as they are duplicates
     Sema::TentativeAnalysisScope DisableDiag(SemaRef);
 
-    for (auto It = Rec.ImmediateInvocationCandidates.rbegin();
-         It != Rec.ImmediateInvocationCandidates.rend(); It++)
+    for (auto It = Rare.ImmediateInvocationCandidates.rbegin();
+         It != Rare.ImmediateInvocationCandidates.rend(); It++)
       if (!It->getInt())
         RemoveNestedImmediateInvocation(SemaRef, Rec, It);
-  } else if (Rec.ImmediateInvocationCandidates.size() == 1 && HasRefs) {
+  } else if (Rare.ImmediateInvocationCandidates.size() == 1 && HasRefs) {
     struct SimpleRemove : DynamicRecursiveASTVisitor {
       llvm::SmallPtrSetImpl<Expr *> &DRSet;
       SimpleRemove(llvm::SmallPtrSetImpl<Expr *> &S) : DRSet(S) {}
@@ -19381,85 +19385,87 @@ HandleImmediateInvocations(Sema &SemaRef,
         DRSet.erase(E);
         return DRSet.size();
       }
-    } Visitor(*Rec.ReferenceToConsteval);
+    } Visitor(Rare.ReferenceToConsteval);
     Visitor.TraverseStmt(
-        Rec.ImmediateInvocationCandidates.front().getPointer()->getSubExpr());
+        Rare.ImmediateInvocationCandidates.front().getPointer()->getSubExpr());
   }
-  for (auto CE : Rec.ImmediateInvocationCandidates)
+  for (auto CE : Rare.ImmediateInvocationCandidates)
     if (!CE.getInt())
       EvaluateAndDiagnoseImmediateInvocation(SemaRef, CE);
-  if (Rec.ReferenceToConsteval) {
-    for (Expr *E : *Rec.ReferenceToConsteval) {
-      // If the expression is immediate escalating, it is not an error;
-      // The outer context itself becomes immediate and further errors,
-      // if any, will be handled by DiagnoseImmediateEscalatingReason.
-      if (cast<DeclRefExpr>(E)->isImmediateEscalating())
-        continue;
+  for (Expr *E : Rare.ReferenceToConsteval) {
+    // If the expression is immediate escalating, it is not an error;
+    // The outer context itself becomes immediate and further errors,
+    // if any, will be handled by DiagnoseImmediateEscalatingReason.
+    if (cast<DeclRefExpr>(E)->isImmediateEscalating())
+      continue;
 
-      // C++26 [expr.const.imm]p3:
-      //   An immediate-escalating expression shall appear only in an
-      //   immediate-escalating function.
-      if (Rec.InImmediateEscalatingFunctionContext)
-        SemaRef.MarkExpressionAsImmediateEscalating(E);
-      else
-        diagnoseInvalidImmediateConstantExpr(SemaRef, E);
-    }
+    // C++26 [expr.const.imm]p3:
+    //   An immediate-escalating expression shall appear only in an
+    //   immediate-escalating function.
+    if (Rec.InImmediateEscalatingFunctionContext)
+      SemaRef.MarkExpressionAsImmediateEscalating(E);
+    else
+      diagnoseInvalidImmediateConstantExpr(SemaRef, E);
   }
 }
 
 void Sema::PopExpressionEvaluationContext() {
-  ExpressionEvaluationContextRecord& Rec = ExprEvalContexts.back();
-  if (!Rec.Lambdas.empty()) {
-    using ExpressionKind = ExpressionEvaluationContextRecord::ExpressionKind;
-    if (!getLangOpts().CPlusPlus20 &&
-        (Rec.ExprContext == ExpressionKind::EK_TemplateArgument ||
-         Rec.isUnevaluated() ||
-         (Rec.isConstantEvaluated() && !getLangOpts().CPlusPlus17))) {
-      unsigned D;
-      if (Rec.isUnevaluated()) {
-        // C++11 [expr.prim.lambda]p2:
-        //   A lambda-expression shall not appear in an unevaluated operand
-        //   (Clause 5).
-        D = diag::err_lambda_unevaluated_operand;
-      } else if (Rec.isConstantEvaluated() && !getLangOpts().CPlusPlus17) {
-        // C++1y [expr.const]p2:
-        //   A conditional-expression e is a core constant expression unless the
-        //   evaluation of e, following the rules of the abstract machine, would
-        //   evaluate [...] a lambda-expression.
-        D = diag::err_lambda_in_constant_expression;
-      } else if (Rec.ExprContext == ExpressionKind::EK_TemplateArgument) {
-        // C++17 [expr.prim.lamda]p2:
-        // A lambda-expression shall not appear [...] in a template-argument.
-        D = diag::err_lambda_in_invalid_context;
-      } else
-        llvm_unreachable("Couldn't infer lambda error message.");
+  ExpressionEvaluationContextRecord &Rec = ExprEvalContexts.back();
+  if (LLVM_UNLIKELY(Rec.Rare)) {
+    auto &Rare = *Rec.Rare;
+    if (!Rare.Lambdas.empty()) {
+      using ExpressionKind = ExpressionEvaluationContextRecord::ExpressionKind;
+      if (!getLangOpts().CPlusPlus20 &&
+          (Rec.ExprContext == ExpressionKind::EK_TemplateArgument ||
+           Rec.isUnevaluated() ||
+           (Rec.isConstantEvaluated() && !getLangOpts().CPlusPlus17))) {
+        unsigned D;
+        if (Rec.isUnevaluated()) {
+          // C++11 [expr.prim.lambda]p2:
+          //   A lambda-expression shall not appear in an unevaluated operand
+          //   (Clause 5).
+          D = diag::err_lambda_unevaluated_operand;
+        } else if (Rec.isConstantEvaluated() && !getLangOpts().CPlusPlus17) {
+          // C++1y [expr.const]p2:
+          //   A conditional-expression e is a core constant expression unless
+          //   the evaluation of e, following the rules of the abstract machine,
+          //   would evaluate [...] a lambda-expression.
+          D = diag::err_lambda_in_constant_expression;
+        } else if (Rec.ExprContext == ExpressionKind::EK_TemplateArgument) {
+          // C++17 [expr.prim.lamda]p2:
+          // A lambda-expression shall not appear [...] in a template-argument.
+          D = diag::err_lambda_in_invalid_context;
+        } else
+          llvm_unreachable("Couldn't infer lambda error message.");
 
-      for (const auto *L : Rec.Lambdas)
-        Diag(L->getBeginLoc(), D);
+        for (const auto *L : Rare.Lambdas)
+          Diag(L->getBeginLoc(), D);
+      }
     }
+
+    // Append the collected materialized temporaries into previous context
+    // before exit if the previous also is a lifetime extending context.
+    if (getLangOpts().CPlusPlus23 && Rec.InLifetimeExtendingContext &&
+        parentEvaluationContext().InLifetimeExtendingContext &&
+        !Rare.ForRangeLifetimeExtendTemps.empty()) {
+      parentEvaluationContext()
+          .getOrCreateRare(CachedExprEvalRareData)
+          .ForRangeLifetimeExtendTemps.append(Rare.ForRangeLifetimeExtendTemps);
+    }
+
+    if (!Rare.PossibleDerefs.empty())
+      WarnOnPendingNoDerefs(Rec);
+    if (!Rare.ImmediateInvocationCandidates.empty() ||
+        !Rare.ReferenceToConsteval.empty())
+      HandleImmediateInvocations(*this, Rec);
+
+    // Warn on any volatile-qualified simple-assignments that are not discarded-
+    // value expressions nor unevaluated operands (those cases get removed from
+    // this list by CheckUnusedVolatileAssignment).
+    for (auto *BO : Rare.VolatileAssignmentLHSs)
+      Diag(BO->getBeginLoc(), diag::warn_deprecated_simple_assign_volatile)
+          << BO->getType();
   }
-
-  // Append the collected materialized temporaries into previous context before
-  // exit if the previous also is a lifetime extending context.
-  if (getLangOpts().CPlusPlus23 && Rec.InLifetimeExtendingContext &&
-      parentEvaluationContext().InLifetimeExtendingContext &&
-      !Rec.ForRangeLifetimeExtendTemps.empty()) {
-    parentEvaluationContext().ForRangeLifetimeExtendTemps.append(
-        Rec.ForRangeLifetimeExtendTemps);
-  }
-
-  if (Rec.PossibleDerefs && !Rec.PossibleDerefs->empty())
-    WarnOnPendingNoDerefs(Rec);
-  if (!Rec.ImmediateInvocationCandidates.empty() ||
-      (Rec.ReferenceToConsteval && !Rec.ReferenceToConsteval->empty()))
-    HandleImmediateInvocations(*this, Rec);
-
-  // Warn on any volatile-qualified simple-assignments that are not discarded-
-  // value expressions nor unevaluated operands (those cases get removed from
-  // this list by CheckUnusedVolatileAssignment).
-  for (auto *BO : Rec.VolatileAssignmentLHSs)
-    Diag(BO->getBeginLoc(), diag::warn_deprecated_simple_assign_volatile)
-        << BO->getType();
 
   // When are coming out of an unevaluated context, clear out any
   // temporaries that we may have created as part of the evaluation of
@@ -19473,17 +19479,22 @@ void Sema::PopExpressionEvaluationContext() {
     Cleanup = Rec.ParentCleanup;
     if (!MaybeODRUseExprs.empty())
       CleanupVarDeclMarking();
-    if (!MaybeODRUseExprs.empty() || !Rec.SavedMaybeODRUseExprs.empty())
-      std::swap(MaybeODRUseExprs, Rec.SavedMaybeODRUseExprs);
+    if (LLVM_UNLIKELY(Rec.Rare && !Rec.Rare->SavedMaybeODRUseExprs.empty()))
+      std::swap(MaybeODRUseExprs, Rec.Rare->SavedMaybeODRUseExprs);
   // Otherwise, merge the contexts together.
   } else {
     Cleanup.mergeFrom(Rec.ParentCleanup);
-    if (!Rec.SavedMaybeODRUseExprs.empty())
-      MaybeODRUseExprs.insert_range(Rec.SavedMaybeODRUseExprs);
+    if (LLVM_UNLIKELY(Rec.Rare && !Rec.Rare->SavedMaybeODRUseExprs.empty()))
+      MaybeODRUseExprs.insert_range(Rec.Rare->SavedMaybeODRUseExprs);
   }
 
-  if (!Rec.MisalignedMembers.empty())
+  if (LLVM_UNLIKELY(Rec.Rare && !Rec.Rare->MisalignedMembers.empty()))
     DiagnoseMisalignedMembers();
+
+  if (LLVM_UNLIKELY(Rec.Rare) && !CachedExprEvalRareData) {
+    Rec.Rare->clear();
+    CachedExprEvalRareData = std::move(Rec.Rare);
+  }
 
   // Pop the current expression evaluation context off the stack.
   ExprEvalContexts.pop_back();
@@ -21954,7 +21965,9 @@ bool Sema::CheckCallReturnType(QualType ReturnType, SourceLocation Loc,
   // type or construct temporaries until we know whether this is the last call.
   if (ExprEvalContexts.back().ExprContext ==
       ExpressionEvaluationContextRecord::EK_Decltype) {
-    ExprEvalContexts.back().DelayedDecltypeCalls.push_back(CE);
+    ExprEvalContexts.back()
+        .getOrCreateRare(CachedExprEvalRareData)
+        .DelayedDecltypeCalls.push_back(CE);
     return false;
   }
 

@@ -1997,13 +1997,14 @@ void Parser::ParseForRangeInitializerAfterColon(ForRangeInit &FRI,
   }
 
   // Before c++23, ForRangeLifetimeExtendTemps should be empty.
-  assert(getLangOpts().CPlusPlus23 ||
-         Actions.ExprEvalContexts.back().ForRangeLifetimeExtendTemps.empty());
+  assert(getLangOpts().CPlusPlus23 || !Actions.ExprEvalContexts.back().Rare ||
+         Actions.ExprEvalContexts.back()
+             .Rare->ForRangeLifetimeExtendTemps.empty());
 
   // Move the collected materialized temporaries into ForRangeInit before
   // ForRangeInitContext exit.
-  FRI.LifetimeExtendTemps =
-      std::move(Actions.ExprEvalContexts.back().ForRangeLifetimeExtendTemps);
+  if (auto &Rare = Actions.ExprEvalContexts.back().Rare)
+    FRI.LifetimeExtendTemps = std::move(Rare->ForRangeLifetimeExtendTemps);
 }
 
 StmtResult

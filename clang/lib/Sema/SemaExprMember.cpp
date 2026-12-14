@@ -1807,10 +1807,9 @@ void Sema::CheckMemberAccessOfNoDeref(const MemberExpr *E) {
     if (const auto *Ptr = dyn_cast<PointerType>(
             E->getBase()->getType().getDesugaredType(Context))) {
       if (Ptr->getPointeeType()->hasAttr(attr::NoDeref)) {
-        auto &PD = ExprEvalContexts.back().PossibleDerefs;
-        if (!PD)
-          PD = std::make_unique<llvm::SmallPtrSet<const Expr *, 8>>();
-        PD->insert(E);
+        ExprEvalContexts.back()
+            .getOrCreateRare(CachedExprEvalRareData)
+            .PossibleDerefs.insert(E);
       }
     }
   }

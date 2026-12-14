@@ -9556,9 +9556,13 @@ TreeTransform<Derived>::TransformCXXForRangeStmt(CXXForRangeStmt *S) {
 
   // Before c++23, ForRangeLifetimeExtendTemps should be empty.
   assert(getSema().getLangOpts().CPlusPlus23 ||
-         getSema().ExprEvalContexts.back().ForRangeLifetimeExtendTemps.empty());
-  auto ForRangeLifetimeExtendTemps =
-      getSema().ExprEvalContexts.back().ForRangeLifetimeExtendTemps;
+         !getSema().ExprEvalContexts.back().Rare ||
+         getSema()
+             .ExprEvalContexts.back()
+             .Rare->ForRangeLifetimeExtendTemps.empty());
+  SmallVector<MaterializeTemporaryExpr *, 0> ForRangeLifetimeExtendTemps;
+  if (auto &Rare = getSema().ExprEvalContexts.back().Rare)
+    ForRangeLifetimeExtendTemps = Rare->ForRangeLifetimeExtendTemps;
 
   StmtResult Begin = getDerived().TransformStmt(S->getBeginStmt());
   if (Begin.isInvalid())
@@ -9697,8 +9701,8 @@ StmtResult TreeTransform<Derived>::TransformCXXExpansionStmtPattern(
     ExpansionInitializer =
         SemaRef.MaybeCreateExprWithCleanups(ExpansionInitializer);
 
-    LifetimeExtendTemps =
-        SemaRef.currentEvaluationContext().ForRangeLifetimeExtendTemps;
+    if (auto &Rare = SemaRef.currentEvaluationContext().Rare)
+      LifetimeExtendTemps = Rare->ForRangeLifetimeExtendTemps;
   }
 
   CXXExpansionStmtPattern *NewPattern = nullptr;
@@ -9804,8 +9808,11 @@ StmtResult TreeTransform<Derived>::TransformCXXExpansionStmtInstantiation(
     if (S->shouldApplyLifetimeExtensionToPreamble()) {
       auto *VD =
           cast<VarDecl>(cast<DeclStmt>(PreambleStmts.front())->getSingleDecl());
+      auto &Rare = SemaRef.currentEvaluationContext().Rare;
       SemaRef.ApplyForRangeOrExpansionStatementLifetimeExtension(
-          VD, SemaRef.currentEvaluationContext().ForRangeLifetimeExtendTemps);
+          VD, Rare ? ArrayRef<MaterializeTemporaryExpr *>(
+                         Rare->ForRangeLifetimeExtendTemps)
+                   : ArrayRef<MaterializeTemporaryExpr *>());
     }
   }
 
