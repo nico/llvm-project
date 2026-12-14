@@ -1640,95 +1640,40 @@ public:
     return CreateFAddFMF(L, R, {}, Name, FPMD);
   }
 
-  Value *CreateFAddFMF(Value *L, Value *R, FMFSource FMFSource,
-                       const Twine &Name = "", MDNode *FPMD = nullptr) {
-    if (IsFPConstrained)
-      return CreateConstrainedFPBinOp(Intrinsic::experimental_constrained_fadd,
-                                      L, R, FMFSource, Name, FPMD);
-
-    if (Value *V =
-            Folder.FoldBinOpFMF(Instruction::FAdd, L, R, FMFSource.get(FMF)))
-      return V;
-    Instruction *I =
-        setFPAttrs(BinaryOperator::CreateFAdd(L, R), FPMD, FMFSource.get(FMF));
-    return Insert(I, Name);
-  }
+  LLVM_ABI Value *CreateFAddFMF(Value *L, Value *R, FMFSource FMFSource,
+                                const Twine &Name = "", MDNode *FPMD = nullptr);
 
   Value *CreateFSub(Value *L, Value *R, const Twine &Name = "",
                     MDNode *FPMD = nullptr) {
     return CreateFSubFMF(L, R, {}, Name, FPMD);
   }
 
-  Value *CreateFSubFMF(Value *L, Value *R, FMFSource FMFSource,
-                       const Twine &Name = "", MDNode *FPMD = nullptr) {
-    if (IsFPConstrained)
-      return CreateConstrainedFPBinOp(Intrinsic::experimental_constrained_fsub,
-                                      L, R, FMFSource, Name, FPMD);
-
-    if (Value *V =
-            Folder.FoldBinOpFMF(Instruction::FSub, L, R, FMFSource.get(FMF)))
-      return V;
-    Instruction *I =
-        setFPAttrs(BinaryOperator::CreateFSub(L, R), FPMD, FMFSource.get(FMF));
-    return Insert(I, Name);
-  }
+  LLVM_ABI Value *CreateFSubFMF(Value *L, Value *R, FMFSource FMFSource,
+                                const Twine &Name = "", MDNode *FPMD = nullptr);
 
   Value *CreateFMul(Value *L, Value *R, const Twine &Name = "",
                     MDNode *FPMD = nullptr) {
     return CreateFMulFMF(L, R, {}, Name, FPMD);
   }
 
-  Value *CreateFMulFMF(Value *L, Value *R, FMFSource FMFSource,
-                       const Twine &Name = "", MDNode *FPMD = nullptr) {
-    if (IsFPConstrained)
-      return CreateConstrainedFPBinOp(Intrinsic::experimental_constrained_fmul,
-                                      L, R, FMFSource, Name, FPMD);
-
-    if (Value *V =
-            Folder.FoldBinOpFMF(Instruction::FMul, L, R, FMFSource.get(FMF)))
-      return V;
-    Instruction *I =
-        setFPAttrs(BinaryOperator::CreateFMul(L, R), FPMD, FMFSource.get(FMF));
-    return Insert(I, Name);
-  }
+  LLVM_ABI Value *CreateFMulFMF(Value *L, Value *R, FMFSource FMFSource,
+                                const Twine &Name = "", MDNode *FPMD = nullptr);
 
   Value *CreateFDiv(Value *L, Value *R, const Twine &Name = "",
                     MDNode *FPMD = nullptr) {
     return CreateFDivFMF(L, R, {}, Name, FPMD);
   }
 
-  Value *CreateFDivFMF(Value *L, Value *R, FMFSource FMFSource,
-                       const Twine &Name = "", MDNode *FPMD = nullptr) {
-    if (IsFPConstrained)
-      return CreateConstrainedFPBinOp(Intrinsic::experimental_constrained_fdiv,
-                                      L, R, FMFSource, Name, FPMD);
-
-    if (Value *V =
-            Folder.FoldBinOpFMF(Instruction::FDiv, L, R, FMFSource.get(FMF)))
-      return V;
-    Instruction *I =
-        setFPAttrs(BinaryOperator::CreateFDiv(L, R), FPMD, FMFSource.get(FMF));
-    return Insert(I, Name);
-  }
+  LLVM_ABI Value *CreateFDivFMF(Value *L, Value *R, FMFSource FMFSource,
+                                const Twine &Name = "", MDNode *FPMD = nullptr);
 
   Value *CreateFRem(Value *L, Value *R, const Twine &Name = "",
                     MDNode *FPMD = nullptr) {
     return CreateFRemFMF(L, R, {}, Name, FPMD);
   }
 
-  Value *CreateFRemFMF(Value *L, Value *R, FMFSource FMFSource,
-                       const Twine &Name = "", MDNode *FPMD = nullptr) {
-    if (IsFPConstrained)
-      return CreateConstrainedFPBinOp(Intrinsic::experimental_constrained_frem,
-                                      L, R, FMFSource, Name, FPMD);
-
-    if (Value *V =
-            Folder.FoldBinOpFMF(Instruction::FRem, L, R, FMFSource.get(FMF)))
-      return V;
-    Instruction *I =
-        setFPAttrs(BinaryOperator::CreateFRem(L, R), FPMD, FMFSource.get(FMF));
-    return Insert(I, Name);
-  }
+  LLVM_ABI Value *CreateFRemFMF(Value *L, Value *R, FMFSource FMFSource,
+                                const Twine &Name = "", MDNode *FPMD = nullptr);
 
   Value *CreateBinOp(Instruction::BinaryOps Opc,
                      Value *LHS, Value *RHS, const Twine &Name = "",
@@ -1736,38 +1681,18 @@ public:
     return CreateBinOpFMF(Opc, LHS, RHS, {}, Name, FPMathTag);
   }
 
-  Value *CreateBinOpFMF(Instruction::BinaryOps Opc, Value *LHS, Value *RHS,
-                        FMFSource FMFSource, const Twine &Name = "",
-                        MDNode *FPMathTag = nullptr) {
-    if (Value *V = Folder.FoldBinOpFMF(Opc, LHS, RHS, FMFSource.get(FMF)))
-      return V;
-    Instruction *BinOp = BinaryOperator::Create(Opc, LHS, RHS);
-    if (isa<FPMathOperator>(BinOp))
-      setFPAttrs(BinOp, FPMathTag, FMFSource.get(FMF));
-    return Insert(BinOp, Name);
-  }
+  LLVM_ABI Value *CreateBinOpFMF(Instruction::BinaryOps Opc, Value *LHS,
+                                 Value *RHS, FMFSource FMFSource,
+                                 const Twine &Name = "",
+                                 MDNode *FPMathTag = nullptr);
 
-  Value *CreateNoWrapBinOp(Instruction::BinaryOps Opc, Value *LHS, Value *RHS,
-                           bool IsNUW, bool IsNSW, const Twine &Name = "") {
-    if (Value *V = Folder.FoldNoWrapBinOp(Opc, LHS, RHS, IsNUW, IsNSW))
-      return V;
-    Instruction *BinOp = BinaryOperator::Create(Opc, LHS, RHS);
-    if (IsNUW)
-      BinOp->setHasNoUnsignedWrap(IsNUW);
-    if (IsNSW)
-      BinOp->setHasNoSignedWrap(IsNSW);
-    return Insert(BinOp, Name);
-  }
+  LLVM_ABI Value *CreateNoWrapBinOp(Instruction::BinaryOps Opc, Value *LHS,
+                                    Value *RHS, bool IsNUW, bool IsNSW,
+                                    const Twine &Name = "");
 
-  Value *CreateExactBinOp(Instruction::BinaryOps Opc, Value *LHS, Value *RHS,
-                          bool IsExact, const Twine &Name = "") {
-    if (Value *V = Folder.FoldExactBinOp(Opc, LHS, RHS, IsExact))
-      return V;
-    Instruction *BinOp = BinaryOperator::Create(Opc, LHS, RHS);
-    if (IsExact)
-      BinOp->setIsExact(IsExact);
-    return Insert(BinOp, Name);
-  }
+  LLVM_ABI Value *CreateExactBinOp(Instruction::BinaryOps Opc, Value *LHS,
+                                   Value *RHS, bool IsExact,
+                                   const Twine &Name = "");
 
   Value *CreateLogicalAnd(Value *Cond1, Value *Cond2, const Twine &Name = "",
                           Instruction *MDFrom = nullptr) {
@@ -2321,17 +2246,9 @@ public:
     return CreateCast(Instruction::BitCast, V, DestTy, Name);
   }
 
-  Value *CreateAddrSpaceCast(Value *V, Type *DestTy, const Twine &Name = "",
-                             bool IsNonNull = false) {
-    if (V->getType() == DestTy)
-      return V;
-    if (Value *Folded = Folder.FoldCast(Instruction::AddrSpaceCast, V, DestTy))
-      return Folded;
-    Instruction *I = Insert(new AddrSpaceCastInst(V, DestTy), Name);
-    if (IsNonNull)
-      cast<AddrSpaceCastInst>(I)->setNonNull();
-    return I;
-  }
+  LLVM_ABI Value *CreateAddrSpaceCast(Value *V, Type *DestTy,
+                                      const Twine &Name = "",
+                                      bool IsNonNull = false);
 
   Value *CreateZExtOrBitCast(Value *V, Type *DestTy, const Twine &Name = "") {
     Instruction::CastOps CastOp =
@@ -2357,44 +2274,19 @@ public:
     return CreateCast(CastOp, V, DestTy, Name);
   }
 
-  Value *CreateCast(Instruction::CastOps Op, Value *V, Type *DestTy,
-                    const Twine &Name = "", MDNode *FPMathTag = nullptr,
-                    FMFSource FMFSource = {}) {
-    if (V->getType() == DestTy)
-      return V;
-    if (Value *Folded = Folder.FoldCast(Op, V, DestTy))
-      return Folded;
-    Instruction *Cast = CastInst::Create(Op, V, DestTy);
-    if (isa<FPMathOperator>(Cast))
-      setFPAttrs(Cast, FPMathTag, FMFSource.get(FMF));
-    return Insert(Cast, Name);
-  }
+  LLVM_ABI Value *CreateCast(Instruction::CastOps Op, Value *V, Type *DestTy,
+                             const Twine &Name = "",
+                             MDNode *FPMathTag = nullptr,
+                             FMFSource FMFSource = {});
 
-  Value *CreatePointerCast(Value *V, Type *DestTy,
-                           const Twine &Name = "") {
-    if (V->getType() == DestTy)
-      return V;
-    if (auto *VC = dyn_cast<Constant>(V))
-      return Insert(Folder.CreatePointerCast(VC, DestTy), Name);
-    return Insert(CastInst::CreatePointerCast(V, DestTy), Name);
-  }
+  LLVM_ABI Value *CreatePointerCast(Value *V, Type *DestTy,
+                                    const Twine &Name = "");
 
   // With opaque pointers enabled, this can be substituted with
   // CreateAddrSpaceCast.
   // TODO: Replace uses of this method and remove the method itself.
-  Value *CreatePointerBitCastOrAddrSpaceCast(Value *V, Type *DestTy,
-                                             const Twine &Name = "") {
-    if (V->getType() == DestTy)
-      return V;
-
-    if (auto *VC = dyn_cast<Constant>(V)) {
-      return Insert(Folder.CreatePointerBitCastOrAddrSpaceCast(VC, DestTy),
-                    Name);
-    }
-
-    return Insert(CastInst::CreatePointerBitCastOrAddrSpaceCast(V, DestTy),
-                  Name);
-  }
+  LLVM_ABI Value *CreatePointerBitCastOrAddrSpaceCast(Value *V, Type *DestTy,
+                                                      const Twine &Name = "");
 
   Value *CreateIntCast(Value *V, Type *DestTy, bool isSigned,
                        const Twine &Name = "") {
@@ -2565,15 +2457,8 @@ public:
     return CreateFCmp(FCmpInst::FCMP_UNE, LHS, RHS, Name, FPMathTag);
   }
 
-  Value *CreateICmp(CmpInst::Predicate P, Value *LHS, Value *RHS,
-                    const Twine &Name = "", bool HasSameSign = false) {
-    if (auto *V = Folder.FoldCmp(P, LHS, RHS))
-      return V;
-    ICmpInst *I = Insert(new ICmpInst(P, LHS, RHS), Name);
-    if (HasSameSign)
-      I->setSameSign();
-    return I;
-  }
+  LLVM_ABI Value *CreateICmp(CmpInst::Predicate P, Value *LHS, Value *RHS,
+                             const Twine &Name = "", bool HasSameSign = false);
 
   // Create a quiet floating-point comparison (i.e. one that raises an FP
   // exception only in the case where an input is a signaling NaN).
@@ -2623,13 +2508,8 @@ public:
   // Instruction creation methods: Other Instructions
   //===--------------------------------------------------------------------===//
 
-  PHINode *CreatePHI(Type *Ty, unsigned NumReservedValues,
-                     const Twine &Name = "") {
-    PHINode *Phi = PHINode::Create(Ty, NumReservedValues);
-    if (isa<FPMathOperator>(Phi))
-      setFPAttrs(Phi, nullptr /* MDNode* */, FMF);
-    return Insert(Phi, Name);
-  }
+  LLVM_ABI PHINode *CreatePHI(Type *Ty, unsigned NumReservedValues,
+                              const Twine &Name = "");
 
 private:
   CallInst *createCallHelper(Function *Callee, ArrayRef<Value *> Ops,
@@ -2637,16 +2517,10 @@ private:
                              ArrayRef<OperandBundleDef> OpBundles = {});
 
 public:
-  CallInst *CreateCall(FunctionType *FTy, Value *Callee,
-                       ArrayRef<Value *> Args = {}, const Twine &Name = "",
-                       MDNode *FPMathTag = nullptr) {
-    CallInst *CI = CallInst::Create(FTy, Callee, Args, DefaultOperandBundles);
-    if (IsFPConstrained)
-      setConstrainedFPCallAttr(CI);
-    if (isa<FPMathOperator>(CI))
-      setFPAttrs(CI, FPMathTag, FMF);
-    return Insert(CI, Name);
-  }
+  LLVM_ABI CallInst *CreateCall(FunctionType *FTy, Value *Callee,
+                                ArrayRef<Value *> Args = {},
+                                const Twine &Name = "",
+                                MDNode *FPMathTag = nullptr);
 
   CallInst *CreateCall(FunctionType *FTy, Value *Callee, ArrayRef<Value *> Args,
                        FMFSource FMFSource, const Twine &Name = "",
@@ -2655,28 +2529,17 @@ public:
                       FPMathTag);
   }
 
-  CallInst *CreateCall(FunctionType *FTy, Value *Callee, ArrayRef<Value *> Args,
-                       ArrayRef<OperandBundleDef> OpBundles,
-                       const Twine &Name = "", MDNode *FPMathTag = nullptr) {
-    CallInst *CI = CallInst::Create(FTy, Callee, Args, OpBundles);
-    if (IsFPConstrained)
-      setConstrainedFPCallAttr(CI);
-    if (isa<FPMathOperator>(CI))
-      setFPAttrs(CI, FPMathTag, FMF);
-    return Insert(CI, Name);
-  }
+  LLVM_ABI CallInst *CreateCall(FunctionType *FTy, Value *Callee,
+                                ArrayRef<Value *> Args,
+                                ArrayRef<OperandBundleDef> OpBundles,
+                                const Twine &Name = "",
+                                MDNode *FPMathTag = nullptr);
 
-  CallInst *CreateCall(FunctionType *FTy, Value *Callee, ArrayRef<Value *> Args,
-                       ArrayRef<OperandBundleDef> OpBundles,
-                       FMFSource FMFSource, const Twine &Name = "",
-                       MDNode *FPMathTag = nullptr) {
-    CallInst *CI = CallInst::Create(FTy, Callee, Args, OpBundles);
-    if (IsFPConstrained)
-      setConstrainedFPCallAttr(CI);
-    if (isa<FPMathOperator>(CI))
-      setFPAttrs(CI, FPMathTag, FMFSource.get(FMF));
-    return Insert(CI, Name);
-  }
+  LLVM_ABI CallInst *CreateCall(FunctionType *FTy, Value *Callee,
+                                ArrayRef<Value *> Args,
+                                ArrayRef<OperandBundleDef> OpBundles,
+                                FMFSource FMFSource, const Twine &Name = "",
+                                MDNode *FPMathTag = nullptr);
 
   CallInst *CreateCall(FunctionCallee Callee, ArrayRef<Value *> Args = {},
                        const Twine &Name = "", MDNode *FPMathTag = nullptr) {
@@ -2733,12 +2596,8 @@ public:
     return Insert(new VAArgInst(List, Ty), Name);
   }
 
-  Value *CreateExtractElement(Value *Vec, Value *Idx,
-                              const Twine &Name = "") {
-    if (Value *V = Folder.FoldExtractElement(Vec, Idx))
-      return V;
-    return Insert(ExtractElementInst::Create(Vec, Idx), Name);
-  }
+  LLVM_ABI Value *CreateExtractElement(Value *Vec, Value *Idx,
+                                       const Twine &Name = "");
 
   Value *CreateExtractElement(Value *Vec, uint64_t Idx,
                               const Twine &Name = "") {
@@ -2755,32 +2614,20 @@ public:
     return CreateInsertElement(PoisonValue::get(VecTy), NewElt, Idx, Name);
   }
 
-  Value *CreateInsertElement(Value *Vec, Value *NewElt, Value *Idx,
-                             const Twine &Name = "") {
-    if (Value *V = Folder.FoldInsertElement(Vec, NewElt, Idx))
-      return V;
-    return Insert(InsertElementInst::Create(Vec, NewElt, Idx), Name);
-  }
+  LLVM_ABI Value *CreateInsertElement(Value *Vec, Value *NewElt, Value *Idx,
+                                      const Twine &Name = "");
 
   Value *CreateInsertElement(Value *Vec, Value *NewElt, uint64_t Idx,
                              const Twine &Name = "") {
     return CreateInsertElement(Vec, NewElt, getInt64(Idx), Name);
   }
 
-  Value *CreateShuffleVector(Value *V1, Value *V2, Value *Mask,
-                             const Twine &Name = "") {
-    SmallVector<int, 16> IntMask;
-    ShuffleVectorInst::getShuffleMask(cast<Constant>(Mask), IntMask);
-    return CreateShuffleVector(V1, V2, IntMask, Name);
-  }
+  LLVM_ABI Value *CreateShuffleVector(Value *V1, Value *V2, Value *Mask,
+                                      const Twine &Name = "");
 
   /// See class ShuffleVectorInst for a description of the mask representation.
-  Value *CreateShuffleVector(Value *V1, Value *V2, ArrayRef<int> Mask,
-                             const Twine &Name = "") {
-    if (Value *V = Folder.FoldShuffleVector(V1, V2, Mask))
-      return V;
-    return Insert(new ShuffleVectorInst(V1, V2, Mask), Name);
-  }
+  LLVM_ABI Value *CreateShuffleVector(Value *V1, Value *V2, ArrayRef<int> Mask,
+                                      const Twine &Name = "");
 
   /// Create a unary shuffle. The second vector operand of the IR instruction
   /// is poison.
@@ -2792,19 +2639,12 @@ public:
   LLVM_ABI Value *CreateVectorInterleave(ArrayRef<Value *> Ops,
                                          const Twine &Name = "");
 
-  Value *CreateExtractValue(Value *Agg, ArrayRef<unsigned> Idxs,
-                            const Twine &Name = "") {
-    if (auto *V = Folder.FoldExtractValue(Agg, Idxs))
-      return V;
-    return Insert(ExtractValueInst::Create(Agg, Idxs), Name);
-  }
+  LLVM_ABI Value *CreateExtractValue(Value *Agg, ArrayRef<unsigned> Idxs,
+                                     const Twine &Name = "");
 
-  Value *CreateInsertValue(Value *Agg, Value *Val, ArrayRef<unsigned> Idxs,
-                           const Twine &Name = "") {
-    if (auto *V = Folder.FoldInsertValue(Agg, Val, Idxs))
-      return V;
-    return Insert(InsertValueInst::Create(Agg, Val, Idxs), Name);
-  }
+  LLVM_ABI Value *CreateInsertValue(Value *Agg, Value *Val,
+                                    ArrayRef<unsigned> Idxs,
+                                    const Twine &Name = "");
 
   LandingPadInst *CreateLandingPad(Type *Ty, unsigned NumClauses,
                                    const Twine &Name = "") {

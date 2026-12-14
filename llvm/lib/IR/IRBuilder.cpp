@@ -1531,6 +1531,256 @@ Value *IRBuilderBase::CreateGEP(Type *Ty, Value *OrigPtr,
   return Ptr;
 }
 
+Value *IRBuilderBase::CreateFAddFMF(Value *L, Value *R, FMFSource FMFSource,
+                                    const Twine &Name, MDNode *FPMD) {
+  if (IsFPConstrained)
+    return CreateConstrainedFPBinOp(Intrinsic::experimental_constrained_fadd, L,
+                                    R, FMFSource, Name, FPMD);
+
+  if (Value *V =
+          Folder.FoldBinOpFMF(Instruction::FAdd, L, R, FMFSource.get(FMF)))
+    return V;
+  Instruction *I =
+      setFPAttrs(BinaryOperator::CreateFAdd(L, R), FPMD, FMFSource.get(FMF));
+  return Insert(I, Name);
+}
+
+Value *IRBuilderBase::CreateFSubFMF(Value *L, Value *R, FMFSource FMFSource,
+                                    const Twine &Name, MDNode *FPMD) {
+  if (IsFPConstrained)
+    return CreateConstrainedFPBinOp(Intrinsic::experimental_constrained_fsub, L,
+                                    R, FMFSource, Name, FPMD);
+
+  if (Value *V =
+          Folder.FoldBinOpFMF(Instruction::FSub, L, R, FMFSource.get(FMF)))
+    return V;
+  Instruction *I =
+      setFPAttrs(BinaryOperator::CreateFSub(L, R), FPMD, FMFSource.get(FMF));
+  return Insert(I, Name);
+}
+
+Value *IRBuilderBase::CreateFMulFMF(Value *L, Value *R, FMFSource FMFSource,
+                                    const Twine &Name, MDNode *FPMD) {
+  if (IsFPConstrained)
+    return CreateConstrainedFPBinOp(Intrinsic::experimental_constrained_fmul, L,
+                                    R, FMFSource, Name, FPMD);
+
+  if (Value *V =
+          Folder.FoldBinOpFMF(Instruction::FMul, L, R, FMFSource.get(FMF)))
+    return V;
+  Instruction *I =
+      setFPAttrs(BinaryOperator::CreateFMul(L, R), FPMD, FMFSource.get(FMF));
+  return Insert(I, Name);
+}
+
+Value *IRBuilderBase::CreateFDivFMF(Value *L, Value *R, FMFSource FMFSource,
+                                    const Twine &Name, MDNode *FPMD) {
+  if (IsFPConstrained)
+    return CreateConstrainedFPBinOp(Intrinsic::experimental_constrained_fdiv, L,
+                                    R, FMFSource, Name, FPMD);
+
+  if (Value *V =
+          Folder.FoldBinOpFMF(Instruction::FDiv, L, R, FMFSource.get(FMF)))
+    return V;
+  Instruction *I =
+      setFPAttrs(BinaryOperator::CreateFDiv(L, R), FPMD, FMFSource.get(FMF));
+  return Insert(I, Name);
+}
+
+Value *IRBuilderBase::CreateFRemFMF(Value *L, Value *R, FMFSource FMFSource,
+                                    const Twine &Name, MDNode *FPMD) {
+  if (IsFPConstrained)
+    return CreateConstrainedFPBinOp(Intrinsic::experimental_constrained_frem, L,
+                                    R, FMFSource, Name, FPMD);
+
+  if (Value *V =
+          Folder.FoldBinOpFMF(Instruction::FRem, L, R, FMFSource.get(FMF)))
+    return V;
+  Instruction *I =
+      setFPAttrs(BinaryOperator::CreateFRem(L, R), FPMD, FMFSource.get(FMF));
+  return Insert(I, Name);
+}
+
+Value *IRBuilderBase::CreateBinOpFMF(Instruction::BinaryOps Opc, Value *LHS,
+                                     Value *RHS, FMFSource FMFSource,
+                                     const Twine &Name, MDNode *FPMathTag) {
+  if (Value *V = Folder.FoldBinOpFMF(Opc, LHS, RHS, FMFSource.get(FMF)))
+    return V;
+  Instruction *BinOp = BinaryOperator::Create(Opc, LHS, RHS);
+  if (isa<FPMathOperator>(BinOp))
+    setFPAttrs(BinOp, FPMathTag, FMFSource.get(FMF));
+  return Insert(BinOp, Name);
+}
+
+Value *IRBuilderBase::CreateNoWrapBinOp(Instruction::BinaryOps Opc, Value *LHS,
+                                        Value *RHS, bool IsNUW, bool IsNSW,
+                                        const Twine &Name) {
+  if (Value *V = Folder.FoldNoWrapBinOp(Opc, LHS, RHS, IsNUW, IsNSW))
+    return V;
+  Instruction *BinOp = BinaryOperator::Create(Opc, LHS, RHS);
+  if (IsNUW)
+    BinOp->setHasNoUnsignedWrap(IsNUW);
+  if (IsNSW)
+    BinOp->setHasNoSignedWrap(IsNSW);
+  return Insert(BinOp, Name);
+}
+
+Value *IRBuilderBase::CreateExactBinOp(Instruction::BinaryOps Opc, Value *LHS,
+                                       Value *RHS, bool IsExact,
+                                       const Twine &Name) {
+  if (Value *V = Folder.FoldExactBinOp(Opc, LHS, RHS, IsExact))
+    return V;
+  Instruction *BinOp = BinaryOperator::Create(Opc, LHS, RHS);
+  if (IsExact)
+    BinOp->setIsExact(IsExact);
+  return Insert(BinOp, Name);
+}
+
+Value *IRBuilderBase::CreateAddrSpaceCast(Value *V, Type *DestTy,
+                                          const Twine &Name, bool IsNonNull) {
+  if (V->getType() == DestTy)
+    return V;
+  if (Value *Folded = Folder.FoldCast(Instruction::AddrSpaceCast, V, DestTy))
+    return Folded;
+  Instruction *I = Insert(new AddrSpaceCastInst(V, DestTy), Name);
+  if (IsNonNull)
+    cast<AddrSpaceCastInst>(I)->setNonNull();
+  return I;
+}
+
+Value *IRBuilderBase::CreateCast(Instruction::CastOps Op, Value *V,
+                                 Type *DestTy, const Twine &Name,
+                                 MDNode *FPMathTag, FMFSource FMFSource) {
+  if (V->getType() == DestTy)
+    return V;
+  if (Value *Folded = Folder.FoldCast(Op, V, DestTy))
+    return Folded;
+  Instruction *Cast = CastInst::Create(Op, V, DestTy);
+  if (isa<FPMathOperator>(Cast))
+    setFPAttrs(Cast, FPMathTag, FMFSource.get(FMF));
+  return Insert(Cast, Name);
+}
+
+Value *IRBuilderBase::CreatePointerCast(Value *V, Type *DestTy,
+                                        const Twine &Name) {
+  if (V->getType() == DestTy)
+    return V;
+  if (auto *VC = dyn_cast<Constant>(V))
+    return Insert(Folder.CreatePointerCast(VC, DestTy), Name);
+  return Insert(CastInst::CreatePointerCast(V, DestTy), Name);
+}
+
+Value *IRBuilderBase::CreatePointerBitCastOrAddrSpaceCast(Value *V,
+                                                          Type *DestTy,
+                                                          const Twine &Name) {
+  if (V->getType() == DestTy)
+    return V;
+
+  if (auto *VC = dyn_cast<Constant>(V)) {
+    return Insert(Folder.CreatePointerBitCastOrAddrSpaceCast(VC, DestTy), Name);
+  }
+
+  return Insert(CastInst::CreatePointerBitCastOrAddrSpaceCast(V, DestTy), Name);
+}
+
+Value *IRBuilderBase::CreateICmp(CmpInst::Predicate P, Value *LHS, Value *RHS,
+                                 const Twine &Name, bool HasSameSign) {
+  if (auto *V = Folder.FoldCmp(P, LHS, RHS))
+    return V;
+  ICmpInst *I = Insert(new ICmpInst(P, LHS, RHS), Name);
+  if (HasSameSign)
+    I->setSameSign();
+  return I;
+}
+
+PHINode *IRBuilderBase::CreatePHI(Type *Ty, unsigned NumReservedValues,
+                                  const Twine &Name) {
+  PHINode *Phi = PHINode::Create(Ty, NumReservedValues);
+  if (isa<FPMathOperator>(Phi))
+    setFPAttrs(Phi, nullptr /* MDNode* */, FMF);
+  return Insert(Phi, Name);
+}
+
+CallInst *IRBuilderBase::CreateCall(FunctionType *FTy, Value *Callee,
+                                    ArrayRef<Value *> Args, const Twine &Name,
+                                    MDNode *FPMathTag) {
+  CallInst *CI = CallInst::Create(FTy, Callee, Args, DefaultOperandBundles);
+  if (IsFPConstrained)
+    setConstrainedFPCallAttr(CI);
+  if (isa<FPMathOperator>(CI))
+    setFPAttrs(CI, FPMathTag, FMF);
+  return Insert(CI, Name);
+}
+
+CallInst *IRBuilderBase::CreateCall(FunctionType *FTy, Value *Callee,
+                                    ArrayRef<Value *> Args,
+                                    ArrayRef<OperandBundleDef> OpBundles,
+                                    const Twine &Name, MDNode *FPMathTag) {
+  CallInst *CI = CallInst::Create(FTy, Callee, Args, OpBundles);
+  if (IsFPConstrained)
+    setConstrainedFPCallAttr(CI);
+  if (isa<FPMathOperator>(CI))
+    setFPAttrs(CI, FPMathTag, FMF);
+  return Insert(CI, Name);
+}
+
+CallInst *IRBuilderBase::CreateCall(FunctionType *FTy, Value *Callee,
+                                    ArrayRef<Value *> Args,
+                                    ArrayRef<OperandBundleDef> OpBundles,
+                                    FMFSource FMFSource, const Twine &Name,
+                                    MDNode *FPMathTag) {
+  CallInst *CI = CallInst::Create(FTy, Callee, Args, OpBundles);
+  if (IsFPConstrained)
+    setConstrainedFPCallAttr(CI);
+  if (isa<FPMathOperator>(CI))
+    setFPAttrs(CI, FPMathTag, FMFSource.get(FMF));
+  return Insert(CI, Name);
+}
+
+Value *IRBuilderBase::CreateExtractElement(Value *Vec, Value *Idx,
+                                           const Twine &Name) {
+  if (Value *V = Folder.FoldExtractElement(Vec, Idx))
+    return V;
+  return Insert(ExtractElementInst::Create(Vec, Idx), Name);
+}
+
+Value *IRBuilderBase::CreateInsertElement(Value *Vec, Value *NewElt, Value *Idx,
+                                          const Twine &Name) {
+  if (Value *V = Folder.FoldInsertElement(Vec, NewElt, Idx))
+    return V;
+  return Insert(InsertElementInst::Create(Vec, NewElt, Idx), Name);
+}
+
+Value *IRBuilderBase::CreateShuffleVector(Value *V1, Value *V2, Value *Mask,
+                                          const Twine &Name) {
+  SmallVector<int, 16> IntMask;
+  ShuffleVectorInst::getShuffleMask(cast<Constant>(Mask), IntMask);
+  return CreateShuffleVector(V1, V2, IntMask, Name);
+}
+
+Value *IRBuilderBase::CreateShuffleVector(Value *V1, Value *V2,
+                                          ArrayRef<int> Mask,
+                                          const Twine &Name) {
+  if (Value *V = Folder.FoldShuffleVector(V1, V2, Mask))
+    return V;
+  return Insert(new ShuffleVectorInst(V1, V2, Mask), Name);
+}
+
+Value *IRBuilderBase::CreateExtractValue(Value *Agg, ArrayRef<unsigned> Idxs,
+                                         const Twine &Name) {
+  if (auto *V = Folder.FoldExtractValue(Agg, Idxs))
+    return V;
+  return Insert(ExtractValueInst::Create(Agg, Idxs), Name);
+}
+
+Value *IRBuilderBase::CreateInsertValue(Value *Agg, Value *Val,
+                                        ArrayRef<unsigned> Idxs,
+                                        const Twine &Name) {
+  if (auto *V = Folder.FoldInsertValue(Agg, Val, Idxs))
+    return V;
+  return Insert(InsertValueInst::Create(Agg, Val, Idxs), Name);
+}
+
 void IRBuilderFolder::anchor() {}
 void ConstantFolder::anchor() {}
 void NoFolder::anchor() {}
