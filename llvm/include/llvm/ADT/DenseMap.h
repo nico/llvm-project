@@ -737,14 +737,16 @@ public:
       return;
     }
 
-    destroyAll();
+    if constexpr (!std::is_trivially_destructible_v<BucketT>)
+      destroyAll();
     llvm::densemap::detail::clearUsed(getUsed(), getNumBuckets());
     setNumEntries(0);
   }
 
   void shrink_and_clear() {
     auto [Reallocate, NewNumBuckets] = Storage.planShrinkAndClear();
-    destroyAll();
+    if constexpr (!std::is_trivially_destructible_v<BucketT>)
+      destroyAll();
     if (!Reallocate) {
       initEmpty(Storage);
       return;
@@ -948,15 +950,19 @@ public:
     unsigned NumBuckets = getNumBuckets();
     BucketT *B = getBuckets();
     bool Removed = false;
-    llvm::densemap::detail::forEachUsed(U, NumBuckets, [&](unsigned I) {
-      if (Pred(B[I])) {
-        B[I].getSecond().~ValueT();
-        B[I].getFirst().~KeyT();
-        llvm::densemap::detail::unsetUsed(U, I);
-        decrementNumEntries();
-        Removed = true;
+    const unsigned NW = llvm::densemap::detail::usedWords(NumBuckets);
+    for (unsigned W = 0; W != NW; ++W) {
+      for (UsedT Bits = U[W]; Bits; Bits &= Bits - 1) {
+        unsigned I = (W << 5) + llvm::countr_zero(Bits);
+        if (Pred(B[I])) {
+          B[I].getSecond().~ValueT();
+          B[I].getFirst().~KeyT();
+          llvm::densemap::detail::unsetUsed(U, I);
+          decrementNumEntries();
+          Removed = true;
+        }
       }
-    });
+    }
     if (Removed) {
       incrementEpoch();
       grow(NumBuckets);
@@ -965,11 +971,11 @@ public:
   }
 
   ValueT &operator[](const KeyT &Key) {
-    return lookupOrInsertIntoBucket(Key).first->second;
+    return lookupOrInsertIntoBucket(Key).Bucket->second;
   }
 
   ValueT &operator[](KeyT &&Key) {
-    return lookupOrInsertIntoBucket(std::move(Key)).first->second;
+    return lookupOrInsertIntoBucket(std::move(Key)).Bucket->second;
   }
 
   void swap(DenseMapBase &RHS) {
@@ -1005,7 +1011,8 @@ public:
       : DenseMapBase(Vals.begin(), Vals.end()) {}
 
   ~DenseMapBase() {
-    destroyAll();
+    if constexpr (!std::is_trivially_destructible_v<BucketT>)
+      destroyAll();
     Storage.deallocateBuckets();
   }
 
@@ -1016,7 +1023,8 @@ public:
   }
 
   DenseMapBase &operator=(DenseMapBase &&other) {
-    destroyAll();
+    if constexpr (!std::is_trivially_destructible_v<BucketT>)
+      destroyAll();
     Storage.deallocateBuckets();
     initWithExactBucketCount(Storage, 0);
     swap(other);
@@ -1055,19 +1063,21 @@ private:
   void destroyAll() {
     // No need to iterate through the buckets if the bucket is trivially
     // destructible.
-    if constexpr (std::is_trivially_destructible_v<BucketT>)
-      return;
+    if constexpr (!std::is_trivially_destructible_v<BucketT>) {
+      if (getNumBuckets() == 0) // Nothing to do.
+        return;
 
-    if (getNumBuckets() == 0) // Nothing to do.
-      return;
-
-    BucketT *B = getBuckets();
-    const UsedT *U = getUsed();
-    const unsigned E = getNumBuckets();
-    llvm::densemap::detail::forEachUsed(U, E, [&](unsigned I) {
-      B[I].getSecond().~ValueT();
-      B[I].getFirst().~KeyT();
-    });
+      BucketT *B = getBuckets();
+      const UsedT *U = getUsed();
+      const unsigned NW = llvm::densemap::detail::usedWords(getNumBuckets());
+      for (unsigned W = 0; W != NW; ++W) {
+        for (UsedT Bits = U[W]; Bits; Bits &= Bits - 1) {
+          unsigned I = (W << 5) + llvm::countr_zero(Bits);
+          B[I].getSecond().~ValueT();
+          B[I].getFirst().~KeyT();
+        }
+      }
+    }
   }
 
   /// Returns the number of buckets to allocate to ensure that the DenseMap can
@@ -1087,25 +1097,29 @@ private:
            "moveFrom requires an empty destination");
     BucketT *SrcB = Src.getBuckets();
     UsedT *SrcU = Src.getUsed();
-    const unsigned E = Src.getNumBuckets();
+    const unsigned NW = llvm::densemap::detail::usedWords(Src.getNumBuckets());
     UsedT *U = Dst.getUsed();
     BucketT *B = Dst.getBuckets();
     const unsigned Mask = Dst.getNumBuckets() - 1;
-    llvm::densemap::detail::forEachUsed(SrcU, E, [&](unsigned I) {
-      // Find the first empty slot on this key's probe chain; there is no equal
-      // key in the destination, so nothing to compare against.
-      unsigned BucketNo = KeyInfoT::getHashValue(SrcB[I].getFirst()) & Mask;
-      while (llvm::densemap::detail::used(U, BucketNo))
-        BucketNo = (BucketNo + 1) & Mask;
-      llvm::densemap::detail::relocateBucket(B + BucketNo, &SrcB[I]);
-      llvm::densemap::detail::setUsed(U, BucketNo);
-    });
+    for (unsigned W = 0; W != NW; ++W) {
+      for (UsedT Bits = SrcU[W]; Bits; Bits &= Bits - 1) {
+        unsigned I = (W << 5) + llvm::countr_zero(Bits);
+        // Find the first empty slot on this key's probe chain; there is no equal
+        // key in the destination, so nothing to compare against.
+        unsigned BucketNo = KeyInfoT::getHashValue(SrcB[I].getFirst()) & Mask;
+        while (llvm::densemap::detail::used(U, BucketNo))
+          BucketNo = (BucketNo + 1) & Mask;
+        llvm::densemap::detail::relocateBucket(B + BucketNo, &SrcB[I]);
+        llvm::densemap::detail::setUsed(U, BucketNo);
+      }
+    }
     Dst.setNumEntries(Src.getNumEntries());
     Src.deallocateBuckets();
   }
 
   LLVM_ATTRIBUTE_NOINLINE void copyFrom(const DenseMapBase &other) {
-    destroyAll();
+    if constexpr (!std::is_trivially_destructible_v<BucketT>)
+      destroyAll();
     Storage.deallocateBuckets();
     setNumEntries(0);
     if (!Storage.allocateBuckets(other.getNumBuckets())) {
@@ -1123,16 +1137,19 @@ private:
     const unsigned NumBuckets = getNumBuckets();
     UsedT *U = getUsed();
     const UsedT *OtherU = other.getUsed();
-    std::memcpy(U, OtherU,
-                llvm::densemap::detail::usedWords(NumBuckets) * sizeof(UsedT));
+    const unsigned NW = llvm::densemap::detail::usedWords(NumBuckets);
+    std::memcpy(U, OtherU, NW * sizeof(UsedT));
     if constexpr (densemap::detail::isRelocatableBucket<BucketT>) {
       memcpy(reinterpret_cast<void *>(Buckets), OtherBuckets,
              NumBuckets * sizeof(BucketT));
     } else {
-      llvm::densemap::detail::forEachUsed(U, NumBuckets, [&](unsigned I) {
-        ::new (&Buckets[I].getFirst()) KeyT(OtherBuckets[I].getFirst());
-        ::new (&Buckets[I].getSecond()) ValueT(OtherBuckets[I].getSecond());
-      });
+      for (unsigned W = 0; W != NW; ++W) {
+        for (UsedT Bits = U[W]; Bits; Bits &= Bits - 1) {
+          unsigned I = (W << 5) + llvm::countr_zero(Bits);
+          ::new (&Buckets[I].getFirst()) KeyT(OtherBuckets[I].getFirst());
+          ::new (&Buckets[I].getSecond()) ValueT(OtherBuckets[I].getSecond());
+        }
+      }
     }
   }
 
@@ -1165,9 +1182,13 @@ private:
     llvm::densemap::detail::unsetUsed(U, I);
   }
 
+  struct BucketLookupResult {
+    BucketT *Bucket;
+    bool Inserted;
+  };
+
   template <typename KeyArgT, typename... Ts>
-  std::pair<BucketT *, bool> lookupOrInsertIntoBucket(KeyArgT &&Key,
-                                                      Ts &&...Args) {
+  BucketLookupResult lookupOrInsertIntoBucket(KeyArgT &&Key, Ts &&...Args) {
     BucketT *TheBucket = nullptr;
     if (LookupBucketFor(Key, TheBucket))
       return {TheBucket, false}; // Already in the map.
