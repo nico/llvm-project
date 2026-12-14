@@ -23,7 +23,7 @@ static_library("Analysis") {
     "//llvm/lib/Frontend/HLSL",
     "//llvm/lib/IR",
     "//llvm/lib/Option",
-    "//llvm/lib/ProfileData",
+    "//llvm/lib/ProfileData:ProfileDataBase",
     "//llvm/lib/Support",
     "//llvm/lib/TargetParser",
   ]

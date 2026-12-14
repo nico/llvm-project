@@ -42,7 +42,7 @@ static_library("CodeGen") {
     "//llvm/lib/Option",
     "//llvm/lib/Passes",
     "//llvm/lib/Plugins",
-    "//llvm/lib/ProfileData",
+    "//llvm/lib/ProfileData:ProfileDataBase",
     "//llvm/lib/ProfileData/Coverage",
     "//llvm/lib/Support",
     "//llvm/lib/Target",

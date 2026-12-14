@@ -30,7 +30,7 @@ static_library("IPO") {
     "//llvm/lib/Linker",
     "//llvm/lib/Object",
     "//llvm/lib/Option",
-    "//llvm/lib/ProfileData",
+    "//llvm/lib/ProfileData:ProfileDataBase",
     "//llvm/lib/Support",
     "//llvm/lib/TargetParser",
     "//llvm/lib/Transforms/AggressiveInstCombine",

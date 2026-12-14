@@ -29,7 +29,7 @@ static_library("CodeGen") {
     "//llvm/lib/IR",
     "//llvm/lib/MC",
     "//llvm/lib/Option",
-    "//llvm/lib/ProfileData",
+    "//llvm/lib/ProfileData:ProfileDataBase",
     "//llvm/lib/Support",
     "//llvm/lib/Target",
     "//llvm/lib/TargetParser",

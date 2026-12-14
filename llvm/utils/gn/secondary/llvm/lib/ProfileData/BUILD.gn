@@ -1,9 +1,13 @@
-static_library("ProfileData") {
-  output_name = "LLVMProfileData"
+# MemProfReader.cpp is the only source in ProfileData that depends on
+# //llvm/lib/DebugInfo/Symbolize (which transitively pulls in PDB, GSYM, MSF,
+# and BTF). Split the non-Symbolize portion into ProfileDataBase so consumers
+# that do not use RawMemProfReader (such as clang and LLVM transforms) avoid
+# building ~125 unused DebugInfo targets.
+static_library("ProfileDataBase") {
+  output_name = "LLVMProfileDataBase"
   deps = [
     "//llvm/lib/DebugInfo/DWARF",
     "//llvm/lib/DebugInfo/DWARF/LowLevel",
-    "//llvm/lib/DebugInfo/Symbolize",
     "//llvm/lib/IR",
     "//llvm/lib/Object",
     "//llvm/lib/Support",
@@ -22,7 +26,6 @@ static_library("ProfileData") {
     "MemProf.cpp",
     "MemProfCommon.cpp",
     "MemProfRadixTree.cpp",
-    "MemProfReader.cpp",
     "MemProfSummary.cpp",
     "MemProfSummaryBuilder.cpp",
     "PGOCtxProfReader.cpp",
@@ -33,4 +36,17 @@ static_library("ProfileData") {
     "SampleProfWriter.cpp",
     "SymbolRemappingReader.cpp",
   ]
+}
+
+static_library("ProfileData") {
+  output_name = "LLVMProfileData"
+  public_deps = [ ":ProfileDataBase" ]
+  deps = [
+    "//llvm/lib/DebugInfo/DWARF",
+    "//llvm/lib/DebugInfo/Symbolize",
+    "//llvm/lib/IR",
+    "//llvm/lib/Object",
+    "//llvm/lib/Support",
+  ]
+  sources = [ "MemProfReader.cpp" ]
 }

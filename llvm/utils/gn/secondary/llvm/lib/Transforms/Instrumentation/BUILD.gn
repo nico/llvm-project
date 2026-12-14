@@ -13,7 +13,7 @@ static_library("Instrumentation") {
     "//llvm/lib/IR",
     "//llvm/lib/MC",
     "//llvm/lib/Option",
-    "//llvm/lib/ProfileData",
+    "//llvm/lib/ProfileData:ProfileDataBase",
     "//llvm/lib/Support",
     "//llvm/lib/TargetParser",
     "//llvm/lib/Transforms/Utils",

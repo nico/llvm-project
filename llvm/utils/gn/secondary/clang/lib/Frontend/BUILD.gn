@@ -16,7 +16,7 @@ static_library("Frontend") {
     "//llvm/lib/Bitcode/Reader",
     "//llvm/lib/Option",
     "//llvm/lib/Plugins",
-    "//llvm/lib/ProfileData",
+    "//llvm/lib/ProfileData:ProfileDataBase",
     "//llvm/lib/Support",
     "//llvm/lib/TargetParser",
   ]
