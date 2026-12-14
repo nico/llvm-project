@@ -13,7 +13,7 @@
 #include "VE.h"
 #include "clang/Basic/Builtins.h"
 #include "clang/Basic/MacroBuilder.h"
-#include "clang/Basic/TargetBuiltins.h"
+#include "clang/Basic/TargetBuiltins/VE.h"
 
 using namespace clang;
 using namespace clang::targets;

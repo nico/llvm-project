@@ -14,7 +14,7 @@
 #define LLVM_CLANG_LIB_BASIC_TARGETS_AARCH64_H
 
 #include "OSTargets.h"
-#include "clang/Basic/TargetBuiltins.h"
+#include "clang/Basic/TargetBuiltins/AArch64.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/TargetParser/AArch64TargetParser.h"
 #include <optional>

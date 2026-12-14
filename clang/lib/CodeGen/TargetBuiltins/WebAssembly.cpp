@@ -11,7 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "CGBuiltin.h"
-#include "clang/Basic/TargetBuiltins.h"
+#include "clang/Basic/TargetBuiltins/WebAssembly.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/IntrinsicsWebAssembly.h"

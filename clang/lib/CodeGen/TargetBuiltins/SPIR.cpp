@@ -12,7 +12,7 @@
 
 #include "CGHLSLRuntime.h"
 #include "CodeGenFunction.h"
-#include "clang/Basic/TargetBuiltins.h"
+#include "clang/Basic/TargetBuiltins/SPIRV.h"
 #include "llvm/IR/Intrinsics.h"
 
 using namespace clang;

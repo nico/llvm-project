@@ -11,7 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "CGBuiltin.h"
-#include "clang/Basic/TargetBuiltins.h"
+#include "clang/Basic/TargetBuiltins/X86.h"
 #include "clang/CodeGenUtils/TargetUtils.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/IntrinsicsX86.h"

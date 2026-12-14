@@ -12,7 +12,7 @@
 
 #include "CGBuiltin.h"
 #include "TargetInfo.h"
-#include "clang/Basic/TargetBuiltins.h"
+#include "clang/Basic/TargetBuiltins/NVPTX.h"
 #include "llvm/IR/IntrinsicsNVPTX.h"
 #include "llvm/TargetParser/AtomicScope.h"
 

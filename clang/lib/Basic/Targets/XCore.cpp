@@ -13,7 +13,7 @@
 #include "XCore.h"
 #include "clang/Basic/Builtins.h"
 #include "clang/Basic/MacroBuilder.h"
-#include "clang/Basic/TargetBuiltins.h"
+#include "clang/Basic/TargetBuiltins/XCore.h"
 
 using namespace clang;
 using namespace clang::targets;

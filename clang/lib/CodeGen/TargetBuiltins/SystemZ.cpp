@@ -12,7 +12,7 @@
 
 #include "CGBuiltin.h"
 #include "CodeGenFunction.h"
-#include "clang/Basic/TargetBuiltins.h"
+#include "clang/Basic/TargetBuiltins/SystemZ.h"
 #include "llvm/IR/IntrinsicsS390.h"
 
 using namespace clang;

@@ -11,7 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "CGBuiltin.h"
-#include "clang/Basic/TargetBuiltins.h"
+#include "clang/Basic/TargetBuiltins/PPC.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/IntrinsicsPowerPC.h"
 #include "llvm/Support/ScopedPrinter.h"

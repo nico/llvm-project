@@ -14,7 +14,7 @@
 #include "Targets.h"
 #include "clang/Basic/Builtins.h"
 #include "clang/Basic/Diagnostic.h"
-#include "clang/Basic/TargetBuiltins.h"
+#include "clang/Basic/TargetBuiltins/WebAssembly.h"
 #include "llvm/ADT/StringSwitch.h"
 
 using namespace clang;

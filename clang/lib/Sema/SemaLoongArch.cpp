@@ -12,7 +12,7 @@
 
 #include "clang/Sema/SemaLoongArch.h"
 #include "clang/Basic/DiagnosticFrontend.h"
-#include "clang/Basic/TargetBuiltins.h"
+#include "clang/Basic/TargetBuiltins/LoongArch.h"
 #include "clang/Basic/TargetInfo.h"
 #include "clang/Sema/Sema.h"
 #include "llvm/ADT/StringRef.h"

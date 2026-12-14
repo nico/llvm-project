@@ -11,7 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "CodeGenFunction.h"
-#include "clang/Basic/TargetBuiltins.h"
+#include "clang/Basic/TargetBuiltins/Hexagon.h"
 #include "llvm/IR/IntrinsicsHexagon.h"
 
 using namespace clang;

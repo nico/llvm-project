@@ -15,7 +15,7 @@
 #ifndef LLVM_CLANG_BASIC_AARCH64CODEGENUTILS_H
 #define LLVM_CLANG_BASIC_AARCH64CODEGENUTILS_H
 
-#include "clang/Basic/TargetBuiltins.h"
+#include "clang/Basic/TargetBuiltins/AArch64.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/IntrinsicsAArch64.h"
 

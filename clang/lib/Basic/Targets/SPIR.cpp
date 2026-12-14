@@ -13,7 +13,7 @@
 #include "SPIR.h"
 #include "AMDGPU.h"
 #include "clang/Basic/MacroBuilder.h"
-#include "clang/Basic/TargetBuiltins.h"
+#include "clang/Basic/TargetBuiltins/SPIRV.h"
 #include "llvm/TargetParser/AMDGPUTargetParser.h"
 
 using namespace clang;

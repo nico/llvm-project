@@ -12,7 +12,7 @@
 
 #include "DirectX.h"
 #include "Targets.h"
-#include "clang/Basic/TargetBuiltins.h"
+#include "clang/Basic/TargetBuiltins/DirectX.h"
 
 using namespace clang;
 using namespace clang::targets;

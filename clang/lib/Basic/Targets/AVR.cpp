@@ -13,7 +13,7 @@
 #include "AVR.h"
 #include "clang/Basic/Builtins.h"
 #include "clang/Basic/MacroBuilder.h"
-#include "clang/Basic/TargetBuiltins.h"
+#include "clang/Basic/TargetBuiltins/AVR.h"
 #include "llvm/TargetParser/AVRTargetParser.h"
 
 using namespace clang;

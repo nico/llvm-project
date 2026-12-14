@@ -9,7 +9,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "clang/Sema/SemaSPIRV.h"
-#include "clang/Basic/TargetBuiltins.h"
+#include "clang/Basic/TargetBuiltins/SPIRV.h"
 #include "clang/Basic/TargetInfo.h"
 #include "clang/Sema/Sema.h"
 

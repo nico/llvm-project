@@ -11,7 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "clang/Sema/SemaNVPTX.h"
-#include "clang/Basic/TargetBuiltins.h"
+#include "clang/Basic/TargetBuiltins/NVPTX.h"
 #include "clang/Sema/Sema.h"
 
 namespace clang {

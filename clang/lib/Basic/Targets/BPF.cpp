@@ -12,7 +12,7 @@
 
 #include "BPF.h"
 #include "clang/Basic/MacroBuilder.h"
-#include "clang/Basic/TargetBuiltins.h"
+#include "clang/Basic/TargetBuiltins/BPF.h"
 #include "llvm/ADT/StringRef.h"
 
 using namespace clang;

@@ -13,7 +13,7 @@
 #include "LoongArch.h"
 #include "clang/Basic/Diagnostic.h"
 #include "clang/Basic/MacroBuilder.h"
-#include "clang/Basic/TargetBuiltins.h"
+#include "clang/Basic/TargetBuiltins/LoongArch.h"
 #include "llvm/TargetParser/LoongArchTargetParser.h"
 
 using namespace clang;

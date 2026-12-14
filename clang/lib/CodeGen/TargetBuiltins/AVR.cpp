@@ -11,7 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "CGBuiltin.h"
-#include "clang/Basic/TargetBuiltins.h"
+#include "clang/Basic/TargetBuiltins/AVR.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/IntrinsicsAVR.h"
 
