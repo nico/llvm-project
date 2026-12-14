@@ -44,7 +44,20 @@ template("tablegen") {
     if (defined(invoker.tblgen_target)) {
       tool = invoker.tblgen_target
     } else {
+      # Automatically use llvm-min-tblgen for emitters compiled into it so
+      # targets like IR/Analysis/Options don't block on full llvm-tblgen.
       tool = "//llvm/utils/TableGen:llvm-tblgen"
+      foreach(arg, invoker.args) {
+        if (arg == "-gen-amdgpu-target-def" || arg == "-gen-arm-target-def" ||
+            arg == "-gen-attrs" || arg == "-gen-directive-decl" ||
+            arg == "-gen-directive-impl" || arg == "-gen-intrinsic-enums" ||
+            arg == "-gen-intrinsic-impl" || arg == "-gen-opt-parser-defs" ||
+            arg == "-gen-riscv-target-def" || arg == "-gen-runtime-libcalls" ||
+            arg == "-gen-target-features" ||
+            arg == "-gen-target-library-info" || arg == "-gen-vt") {
+          tool = "//llvm/utils/TableGen:llvm-min-tblgen"
+        }
+      }
     }
     if (defined(invoker.td_file)) {
       td_file = invoker.td_file
