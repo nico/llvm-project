@@ -1274,14 +1274,14 @@ bool Sema::CheckConstraintSatisfaction(
     const MultiLevelTemplateArgumentList &TemplateArgsLists,
     SourceRange TemplateIDRange, ConstraintSatisfaction &OutSatisfaction,
     const ConceptReference *TopLevelConceptId, Expr **ConvertedExpr) {
-  llvm::TimeTraceScope TimeScope(
-      "CheckConstraintSatisfaction", [TemplateIDRange, this] {
-        return TemplateIDRange.printToString(getSourceManager());
-      });
   if (AssociatedConstraints.empty()) {
     OutSatisfaction.IsSatisfied = true;
     return false;
   }
+  llvm::TimeTraceScope TimeScope(
+      "CheckConstraintSatisfaction", [TemplateIDRange, this] {
+        return TemplateIDRange.printToString(getSourceManager());
+      });
   const auto *Template = dyn_cast_if_present<const NamedDecl *>(Entity);
   if (!Template) {
     return ::CheckConstraintSatisfaction(
@@ -1571,9 +1571,13 @@ bool Sema::FriendConstraintsDependOnEnclosingTemplate(const FunctionDecl *FD) {
 bool Sema::EnsureTemplateArgumentListConstraints(
     TemplateDecl *TD, const MultiLevelTemplateArgumentList &TemplateArgsLists,
     SourceRange TemplateIDRange) {
+  if (!TD->hasAssociatedConstraints())
+    return false;
   ConstraintSatisfaction Satisfaction;
   llvm::SmallVector<AssociatedConstraint, 3> AssociatedConstraints;
   TD->getAssociatedConstraints(AssociatedConstraints);
+  if (AssociatedConstraints.empty())
+    return false;
   if (CheckConstraintSatisfaction(TD, AssociatedConstraints, TemplateArgsLists,
                                   TemplateIDRange, Satisfaction) ||
       !Satisfaction.IsSatisfied) {
@@ -1595,6 +1599,10 @@ static bool CheckFunctionConstraintsWithoutInstantiation(
     Sema &SemaRef, SourceLocation PointOfInstantiation,
     FunctionTemplateDecl *Template, ArrayRef<TemplateArgument> TemplateArgs,
     ConstraintSatisfaction &Satisfaction) {
+  if (!Template->hasAssociatedConstraints()) {
+    Satisfaction.IsSatisfied = true;
+    return false;
+  }
   SmallVector<AssociatedConstraint, 3> TemplateAC;
   Template->getAssociatedConstraints(TemplateAC);
   if (TemplateAC.empty()) {
@@ -1646,6 +1654,10 @@ bool Sema::CheckFunctionTemplateConstraints(
 
   // Note - code synthesis context for the constraints check is created
   // inside CheckConstraintsSatisfaction.
+  if (!Template->hasAssociatedConstraints()) {
+    Satisfaction.IsSatisfied = true;
+    return false;
+  }
   SmallVector<AssociatedConstraint, 3> TemplateAC;
   Template->getAssociatedConstraints(TemplateAC);
   if (TemplateAC.empty()) {

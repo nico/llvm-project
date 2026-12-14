@@ -3231,15 +3231,31 @@ CheckDeducedArgumentConstraints(Sema &S, NamedDecl *Template,
   llvm::SmallVector<AssociatedConstraint, 3> AssociatedConstraints;
   bool DeducedArgsNeedReplacement = false;
   if (auto *TD = dyn_cast<ClassTemplatePartialSpecializationDecl>(Template)) {
+    if (!TD->hasAssociatedConstraints()) {
+      Info.AssociatedConstraintsSatisfaction.IsSatisfied = true;
+      return TemplateDeductionResult::Success;
+    }
     TD->getAssociatedConstraints(AssociatedConstraints);
     DeducedArgsNeedReplacement = !TD->isClassScopeExplicitSpecialization();
   } else if (auto *TD =
                  dyn_cast<VarTemplatePartialSpecializationDecl>(Template)) {
+    if (!TD->hasAssociatedConstraints()) {
+      Info.AssociatedConstraintsSatisfaction.IsSatisfied = true;
+      return TemplateDeductionResult::Success;
+    }
     TD->getAssociatedConstraints(AssociatedConstraints);
     DeducedArgsNeedReplacement = !TD->isClassScopeExplicitSpecialization();
   } else {
-    cast<TemplateDecl>(Template)->getAssociatedConstraints(
-        AssociatedConstraints);
+    auto *TDecl = cast<TemplateDecl>(Template);
+    if (!TDecl->hasAssociatedConstraints()) {
+      Info.AssociatedConstraintsSatisfaction.IsSatisfied = true;
+      return TemplateDeductionResult::Success;
+    }
+    TDecl->getAssociatedConstraints(AssociatedConstraints);
+  }
+  if (AssociatedConstraints.empty()) {
+    Info.AssociatedConstraintsSatisfaction.IsSatisfied = true;
+    return TemplateDeductionResult::Success;
   }
 
   std::optional<ArrayRef<TemplateArgument>> Innermost;

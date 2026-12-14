@@ -241,10 +241,6 @@ void TemplateParameterList::getAssociatedConstraints(
     ACs.emplace_back(getRequiresClause());
 }
 
-bool TemplateParameterList::hasAssociatedConstraints() const {
-  return HasRequiresClause || HasConstrainedParameters;
-}
-
 ArrayRef<TemplateArgument>
 TemplateParameterList::getInjectedTemplateArgs(const ASTContext &Context) {
   if (!InjectedArgs) {
@@ -294,14 +290,6 @@ void TemplateDecl::getAssociatedConstraints(
   if (auto *FD = dyn_cast_or_null<FunctionDecl>(getTemplatedDecl()))
     if (const AssociatedConstraint &TRC = FD->getTrailingRequiresClause())
       ACs.emplace_back(TRC);
-}
-
-bool TemplateDecl::hasAssociatedConstraints() const {
-  if (TemplateParams->hasAssociatedConstraints())
-    return true;
-  if (auto *FD = dyn_cast_or_null<FunctionDecl>(getTemplatedDecl()))
-    return static_cast<bool>(FD->getTrailingRequiresClause());
-  return false;
 }
 
 bool TemplateDecl::isTypeAlias() const {

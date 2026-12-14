@@ -198,7 +198,9 @@ public:
   void getAssociatedConstraints(
       llvm::SmallVectorImpl<AssociatedConstraint> &AC) const;
 
-  bool hasAssociatedConstraints() const;
+  bool hasAssociatedConstraints() const {
+    return HasRequiresClause || HasConstrainedParameters;
+  }
 
   /// Get the template argument list of the template parameter list.
   ArrayRef<TemplateArgument> getInjectedTemplateArgs(const ASTContext &Context);
@@ -424,7 +426,13 @@ public:
   void getAssociatedConstraints(
       llvm::SmallVectorImpl<AssociatedConstraint> &AC) const;
 
-  bool hasAssociatedConstraints() const;
+  bool hasAssociatedConstraints() const {
+    if (TemplateParams->hasAssociatedConstraints())
+      return true;
+    if (auto *FD = dyn_cast_or_null<FunctionDecl>(getTemplatedDecl()))
+      return static_cast<bool>(FD->getTrailingRequiresClause());
+    return false;
+  }
 
   /// Get the underlying, templated declaration.
   NamedDecl *getTemplatedDecl() const { return TemplatedDecl; }
