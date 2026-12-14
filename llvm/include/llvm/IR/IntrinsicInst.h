@@ -253,38 +253,16 @@ class RawLocationWrapper {
 
 public:
   RawLocationWrapper() = default;
-  explicit RawLocationWrapper(Metadata *RawLocation)
-      : RawLocation(RawLocation) {
-    // Allow ValueAsMetadata, empty MDTuple, DIArgList.
-    assert(RawLocation && "unexpected null RawLocation");
-    assert(isa<ValueAsMetadata>(RawLocation) || isa<DIArgList>(RawLocation) ||
-           (isa<MDNode>(RawLocation) &&
-            !cast<MDNode>(RawLocation)->getNumOperands()));
-  }
+  LLVM_ABI explicit RawLocationWrapper(Metadata *RawLocation);
   Metadata *getRawLocation() const { return RawLocation; }
   /// Get the locations corresponding to the variable referenced by the debug
   /// info intrinsic.  Depending on the intrinsic, this could be the
   /// variable's value or its address.
   LLVM_ABI iterator_range<location_op_iterator> location_ops() const;
   LLVM_ABI Value *getVariableLocationOp(unsigned OpIdx) const;
-  unsigned getNumVariableLocationOps() const {
-    if (hasArgList())
-      return cast<DIArgList>(getRawLocation())->getArgs().size();
-    return 1;
-  }
-  bool hasArgList() const { return isa<DIArgList>(getRawLocation()); }
-  bool isKillLocation(const DIExpression *Expression) const {
-    // Check for "kill" sentinel values.
-    // Non-variadic: empty metadata.
-    if (!hasArgList() && isa<MDNode>(getRawLocation()))
-      return true;
-    // Variadic: empty DIArgList with empty expression.
-    if (getNumVariableLocationOps() == 0 && !Expression->isComplex())
-      return true;
-    // Variadic and non-variadic: Interpret expressions using undef or poison
-    // values as kills.
-    return any_of(location_ops(), [](Value *V) { return isa<UndefValue>(V); });
-  }
+  LLVM_ABI unsigned getNumVariableLocationOps() const;
+  LLVM_ABI bool hasArgList() const;
+  LLVM_ABI bool isKillLocation(const DIExpression *Expression) const;
 
   friend bool operator==(const RawLocationWrapper &A,
                          const RawLocationWrapper &B) {
@@ -317,9 +295,7 @@ class DbgVariableIntrinsic : public DbgInfoIntrinsic {
 public:
   LLVM_ABI Value *getVariableLocationOp(unsigned OpIdx) const;
 
-  void setExpression(DIExpression *NewExpr) {
-    setArgOperand(2, MetadataAsValue::get(NewExpr->getContext(), NewExpr));
-  }
+  LLVM_ABI void setExpression(DIExpression *NewExpr);
 
   unsigned getNumVariableLocationOps() const {
     return getWrappedLocation().getNumVariableLocationOps();
@@ -331,13 +307,9 @@ public:
     return getWrappedLocation().isKillLocation(getExpression());
   }
 
-  DILocalVariable *getVariable() const {
-    return cast<DILocalVariable>(getRawVariable());
-  }
+  LLVM_ABI DILocalVariable *getVariable() const;
 
-  DIExpression *getExpression() const {
-    return cast<DIExpression>(getRawExpression());
-  }
+  LLVM_ABI DIExpression *getExpression() const;
 
   Metadata *getRawLocation() const {
     return cast<MetadataAsValue>(getArgOperand(0))->getMetadata();
@@ -437,13 +409,11 @@ public:
   Metadata *getRawAssignID() const {
     return cast<MetadataAsValue>(getArgOperand(OpAssignID))->getMetadata();
   }
-  DIAssignID *getAssignID() const { return cast<DIAssignID>(getRawAssignID()); }
+  LLVM_ABI DIAssignID *getAssignID() const;
   Metadata *getRawAddressExpression() const {
     return cast<MetadataAsValue>(getArgOperand(OpAddressExpr))->getMetadata();
   }
-  DIExpression *getAddressExpression() const {
-    return cast<DIExpression>(getRawAddressExpression());
-  }
+  LLVM_ABI DIExpression *getAddressExpression() const;
   /// \name Casting methods
   /// @{
   static bool classof(const IntrinsicInst *I) {
@@ -458,7 +428,7 @@ public:
 /// This represents the llvm.dbg.label instruction.
 class DbgLabelInst : public DbgInfoIntrinsic {
 public:
-  DILabel *getLabel() const { return cast<DILabel>(getRawLabel()); }
+  LLVM_ABI DILabel *getLabel() const;
 
   Metadata *getRawLabel() const {
     return cast<MetadataAsValue>(getArgOperand(0))->getMetadata();

@@ -72,6 +72,15 @@ bool IntrinsicInst::mayLowerToFunctionCall(Intrinsic::ID IID) {
 /// intrinsics for variables.
 ///
 
+RawLocationWrapper::RawLocationWrapper(Metadata *RawLocation)
+    : RawLocation(RawLocation) {
+  // Allow ValueAsMetadata, empty MDTuple, DIArgList.
+  assert(RawLocation && "unexpected null RawLocation");
+  assert(isa<ValueAsMetadata>(RawLocation) || isa<DIArgList>(RawLocation) ||
+         (isa<MDNode>(RawLocation) &&
+          !cast<MDNode>(RawLocation)->getNumOperands()));
+}
+
 iterator_range<location_op_iterator> RawLocationWrapper::location_ops() const {
   Metadata *MD = getRawLocation();
   assert(MD && "First operand of DbgVariableIntrinsic should be non-null.");
@@ -88,8 +97,55 @@ iterator_range<location_op_iterator> RawLocationWrapper::location_ops() const {
           location_op_iterator(static_cast<ValueAsMetadata *>(nullptr))};
 }
 
+unsigned RawLocationWrapper::getNumVariableLocationOps() const {
+  if (hasArgList())
+    return cast<DIArgList>(getRawLocation())->getArgs().size();
+  return 1;
+}
+
+bool RawLocationWrapper::hasArgList() const {
+  return isa<DIArgList>(getRawLocation());
+}
+
+bool RawLocationWrapper::isKillLocation(const DIExpression *Expression) const {
+  // Check for "kill" sentinel values.
+  // Non-variadic: empty metadata.
+  if (!hasArgList() && isa<MDNode>(getRawLocation()))
+    return true;
+  // Variadic: empty DIArgList with empty expression.
+  if (getNumVariableLocationOps() == 0 && !Expression->isComplex())
+    return true;
+  // Variadic and non-variadic: Interpret expressions using undef or poison
+  // values as kills.
+  return any_of(location_ops(), [](Value *V) { return isa<UndefValue>(V); });
+}
+
+void DbgVariableIntrinsic::setExpression(DIExpression *NewExpr) {
+  setArgOperand(2, MetadataAsValue::get(NewExpr->getContext(), NewExpr));
+}
+
+DILocalVariable *DbgVariableIntrinsic::getVariable() const {
+  return cast<DILocalVariable>(getRawVariable());
+}
+
+DIExpression *DbgVariableIntrinsic::getExpression() const {
+  return cast<DIExpression>(getRawExpression());
+}
+
 Value *DbgVariableIntrinsic::getVariableLocationOp(unsigned OpIdx) const {
   return getWrappedLocation().getVariableLocationOp(OpIdx);
+}
+
+DIAssignID *DbgAssignIntrinsic::getAssignID() const {
+  return cast<DIAssignID>(getRawAssignID());
+}
+
+DIExpression *DbgAssignIntrinsic::getAddressExpression() const {
+  return cast<DIExpression>(getRawAddressExpression());
+}
+
+DILabel *DbgLabelInst::getLabel() const {
+  return cast<DILabel>(getRawLabel());
 }
 
 Value *RawLocationWrapper::getVariableLocationOp(unsigned OpIdx) const {
