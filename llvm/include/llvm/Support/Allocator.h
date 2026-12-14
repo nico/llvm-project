@@ -93,62 +93,15 @@ public:
 
   // Manually implement a move constructor as we must clear the old allocator's
   // slabs as a matter of correctness.
-  BumpPtrAllocatorImpl(BumpPtrAllocatorImpl &&Old)
-      : AllocTy(std::move(Old.getAllocator())), CurPtr(Old.CurPtr),
-        EndSentinel(Old.EndSentinel), Slabs(std::move(Old.Slabs)),
-        CustomSizedSlabs(std::move(Old.CustomSizedSlabs)) {
-#if LLVM_ENABLE_ABI_BREAKING_CHECKS
-    RedZoneSize = Old.RedZoneSize;
-#endif
-    Old.CurPtr = nullptr;
-    Old.EndSentinel = 0;
-    Old.Slabs.clear();
-    Old.CustomSizedSlabs.clear();
-  }
+  BumpPtrAllocatorImpl(BumpPtrAllocatorImpl &&Old);
 
-  ~BumpPtrAllocatorImpl() {
-    DeallocateSlabs(Slabs.begin(), Slabs.end());
-    DeallocateCustomSizedSlabs();
-  }
+  ~BumpPtrAllocatorImpl();
 
-  BumpPtrAllocatorImpl &operator=(BumpPtrAllocatorImpl &&RHS) {
-    DeallocateSlabs(Slabs.begin(), Slabs.end());
-    DeallocateCustomSizedSlabs();
-
-    CurPtr = RHS.CurPtr;
-    EndSentinel = RHS.EndSentinel;
-#if LLVM_ENABLE_ABI_BREAKING_CHECKS
-    RedZoneSize = RHS.RedZoneSize;
-#endif
-    Slabs = std::move(RHS.Slabs);
-    CustomSizedSlabs = std::move(RHS.CustomSizedSlabs);
-    AllocTy::operator=(std::move(RHS.getAllocator()));
-
-    RHS.CurPtr = nullptr;
-    RHS.EndSentinel = 0;
-    RHS.Slabs.clear();
-    RHS.CustomSizedSlabs.clear();
-    return *this;
-  }
+  BumpPtrAllocatorImpl &operator=(BumpPtrAllocatorImpl &&RHS);
 
   /// Deallocate all but the current slab and reset the current pointer
   /// to the beginning of it, freeing all memory allocated so far.
-  void Reset() {
-    // Deallocate all but the first slab, and deallocate all custom-sized slabs.
-    DeallocateCustomSizedSlabs();
-    CustomSizedSlabs.clear();
-
-    if (Slabs.empty())
-      return;
-
-    // Reset the state.
-    CurPtr = (char *)Slabs.front();
-    EndSentinel = uintptr_t(CurPtr) + SlabSize + 1;
-
-    __asan_poison_memory_region(*Slabs.begin(), computeSlabSize(0));
-    DeallocateSlabs(std::next(Slabs.begin()), Slabs.end());
-    Slabs.erase(std::next(Slabs.begin()), Slabs.end());
-  }
+  void Reset();
 
   /// Allocate space at the specified alignment.
   // This method is *not* marked noalias, because
@@ -191,36 +144,7 @@ public:
   }
 
   LLVM_ATTRIBUTE_RETURNS_NONNULL LLVM_ATTRIBUTE_NOINLINE void *
-  AllocateSlow(size_t Size, size_t SizeToAllocate, Align Alignment) {
-    // If Size is really big, allocate a separate slab for it.
-    size_t PaddedSize = SizeToAllocate + Alignment.value() - 1;
-    if (PaddedSize > SizeThreshold) {
-      void *NewSlab =
-          this->getAllocator().Allocate(PaddedSize, alignof(std::max_align_t));
-      // We own the new slab and don't want anyone reading anyting other than
-      // pieces returned from this method.  So poison the whole slab.
-      __asan_poison_memory_region(NewSlab, PaddedSize);
-      CustomSizedSlabs.push_back(std::make_pair(NewSlab, PaddedSize));
-
-      uintptr_t AlignedAddr = alignAddr(NewSlab, Alignment);
-      assert(AlignedAddr + Size <= (uintptr_t)NewSlab + PaddedSize);
-      char *AlignedPtr = (char*)AlignedAddr;
-      __msan_allocated_memory(AlignedPtr, Size);
-      __asan_unpoison_memory_region(AlignedPtr, Size);
-      return AlignedPtr;
-    }
-
-    // Otherwise, start a new slab and try again.
-    StartNewSlab();
-    uintptr_t AlignedAddr = alignAddr(CurPtr, Alignment);
-    assert(AlignedAddr + SizeToAllocate < EndSentinel &&
-           "Unable to allocate memory!");
-    char *AlignedPtr = (char*)AlignedAddr;
-    CurPtr = AlignedPtr + SizeToAllocate;
-    __msan_allocated_memory(AlignedPtr, Size);
-    __asan_unpoison_memory_region(AlignedPtr, Size);
-    return AlignedPtr;
-  }
+  AllocateSlow(size_t Size, size_t SizeToAllocate, Align Alignment);
 
   inline LLVM_ATTRIBUTE_RETURNS_NONNULL void *
   Allocate(size_t Size, size_t Alignment) {
@@ -248,27 +172,7 @@ public:
   /// The returned value is negative iff the object is inside a custom-size
   /// slab.
   /// Returns an empty optional if the pointer is not found in the allocator.
-  std::optional<int64_t> identifyObject(const void *Ptr) {
-    const char *P = static_cast<const char *>(Ptr);
-    int64_t InSlabIdx = 0;
-    for (size_t Idx = 0, E = Slabs.size(); Idx < E; Idx++) {
-      const char *S = static_cast<const char *>(Slabs[Idx]);
-      if (P >= S && P < S + computeSlabSize(Idx))
-        return InSlabIdx + static_cast<int64_t>(P - S);
-      InSlabIdx += static_cast<int64_t>(computeSlabSize(Idx));
-    }
-
-    // Use negative index to denote custom sized slabs.
-    int64_t InCustomSizedSlabIdx = -1;
-    for (const auto &Slab : CustomSizedSlabs) {
-      const char *S = static_cast<const char *>(Slab.first);
-      size_t Size = Slab.second;
-      if (P >= S && P < S + Size)
-        return InCustomSizedSlabIdx - static_cast<int64_t>(P - S);
-      InCustomSizedSlabIdx -= static_cast<int64_t>(Size);
-    }
-    return std::nullopt;
-  }
+  std::optional<int64_t> identifyObject(const void *Ptr);
 
   /// A wrapper around identifyObject that additionally asserts that
   /// the object is indeed within the allocator.
@@ -297,14 +201,7 @@ public:
     return Out / alignof(T);
   }
 
-  size_t getTotalMemory() const {
-    size_t TotalMemory = 0;
-    for (auto I = Slabs.begin(), E = Slabs.end(); I != E; ++I)
-      TotalMemory += computeSlabSize(std::distance(Slabs.begin(), I));
-    for (const auto &PtrAndSize : CustomSizedSlabs)
-      TotalMemory += PtrAndSize.second;
-    return TotalMemory;
-  }
+  size_t getTotalMemory() const;
 
   void setRedZoneSize([[maybe_unused]] size_t NewSize) {
 #if LLVM_ENABLE_ABI_BREAKING_CHECKS
@@ -349,42 +246,203 @@ private:
 
   /// Allocate a new slab and move the bump pointers over into the new
   /// slab, modifying CurPtr and EndSentinel.
-  void StartNewSlab() {
-    size_t AllocatedSlabSize = computeSlabSize(Slabs.size());
-
-    void *NewSlab = this->getAllocator().Allocate(AllocatedSlabSize,
-                                                  alignof(std::max_align_t));
-    // We own the new slab and don't want anyone reading anything other than
-    // pieces returned from this method.  So poison the whole slab.
-    __asan_poison_memory_region(NewSlab, AllocatedSlabSize);
-
-    Slabs.push_back(NewSlab);
-    CurPtr = (char *)(NewSlab);
-    EndSentinel = uintptr_t(NewSlab) + AllocatedSlabSize + 1;
-  }
+  void StartNewSlab();
 
   /// Deallocate a sequence of slabs.
   void DeallocateSlabs(SmallVectorImpl<void *>::iterator I,
-                       SmallVectorImpl<void *>::iterator E) {
-    for (; I != E; ++I) {
-      size_t AllocatedSlabSize =
-          computeSlabSize(std::distance(Slabs.begin(), I));
-      this->getAllocator().Deallocate(*I, AllocatedSlabSize,
-                                      alignof(std::max_align_t));
-    }
-  }
+                       SmallVectorImpl<void *>::iterator E);
 
   /// Deallocate all memory for custom sized slabs.
-  void DeallocateCustomSizedSlabs() {
-    for (auto &PtrAndSize : CustomSizedSlabs) {
-      void *Ptr = PtrAndSize.first;
-      size_t Size = PtrAndSize.second;
-      this->getAllocator().Deallocate(Ptr, Size, alignof(std::max_align_t));
-    }
-  }
+  void DeallocateCustomSizedSlabs();
 
   template <typename T> friend class SpecificBumpPtrAllocator;
 };
+
+template <typename AllocatorT, size_t SlabSize, size_t SizeThreshold,
+          size_t GrowthDelay, size_t MinAlign>
+BumpPtrAllocatorImpl<AllocatorT, SlabSize, SizeThreshold, GrowthDelay,
+                     MinAlign>::BumpPtrAllocatorImpl(BumpPtrAllocatorImpl &&Old)
+    : AllocTy(std::move(Old.getAllocator())), CurPtr(Old.CurPtr),
+      EndSentinel(Old.EndSentinel), Slabs(std::move(Old.Slabs)),
+      CustomSizedSlabs(std::move(Old.CustomSizedSlabs)) {
+#if LLVM_ENABLE_ABI_BREAKING_CHECKS
+  RedZoneSize = Old.RedZoneSize;
+#endif
+  Old.CurPtr = nullptr;
+  Old.EndSentinel = 0;
+  Old.Slabs.clear();
+  Old.CustomSizedSlabs.clear();
+}
+
+template <typename AllocatorT, size_t SlabSize, size_t SizeThreshold,
+          size_t GrowthDelay, size_t MinAlign>
+BumpPtrAllocatorImpl<AllocatorT, SlabSize, SizeThreshold, GrowthDelay,
+                     MinAlign>::~BumpPtrAllocatorImpl() {
+  DeallocateSlabs(Slabs.begin(), Slabs.end());
+  DeallocateCustomSizedSlabs();
+}
+
+template <typename AllocatorT, size_t SlabSize, size_t SizeThreshold,
+          size_t GrowthDelay, size_t MinAlign>
+BumpPtrAllocatorImpl<AllocatorT, SlabSize, SizeThreshold, GrowthDelay, MinAlign> &
+BumpPtrAllocatorImpl<AllocatorT, SlabSize, SizeThreshold, GrowthDelay,
+                     MinAlign>::operator=(BumpPtrAllocatorImpl &&RHS) {
+  DeallocateSlabs(Slabs.begin(), Slabs.end());
+  DeallocateCustomSizedSlabs();
+
+  CurPtr = RHS.CurPtr;
+  EndSentinel = RHS.EndSentinel;
+#if LLVM_ENABLE_ABI_BREAKING_CHECKS
+  RedZoneSize = RHS.RedZoneSize;
+#endif
+  Slabs = std::move(RHS.Slabs);
+  CustomSizedSlabs = std::move(RHS.CustomSizedSlabs);
+  AllocTy::operator=(std::move(RHS.getAllocator()));
+
+  RHS.CurPtr = nullptr;
+  RHS.EndSentinel = 0;
+  RHS.Slabs.clear();
+  RHS.CustomSizedSlabs.clear();
+  return *this;
+}
+
+template <typename AllocatorT, size_t SlabSize, size_t SizeThreshold,
+          size_t GrowthDelay, size_t MinAlign>
+void BumpPtrAllocatorImpl<AllocatorT, SlabSize, SizeThreshold, GrowthDelay,
+                          MinAlign>::Reset() {
+  // Deallocate all but the first slab, and deallocate all custom-sized slabs.
+  DeallocateCustomSizedSlabs();
+  CustomSizedSlabs.clear();
+
+  if (Slabs.empty())
+    return;
+
+  // Reset the state.
+  CurPtr = (char *)Slabs.front();
+  EndSentinel = uintptr_t(CurPtr) + SlabSize + 1;
+
+  __asan_poison_memory_region(*Slabs.begin(), computeSlabSize(0));
+  DeallocateSlabs(std::next(Slabs.begin()), Slabs.end());
+  Slabs.erase(std::next(Slabs.begin()), Slabs.end());
+}
+
+template <typename AllocatorT, size_t SlabSize, size_t SizeThreshold,
+          size_t GrowthDelay, size_t MinAlign>
+LLVM_ATTRIBUTE_RETURNS_NONNULL LLVM_ATTRIBUTE_NOINLINE void *
+BumpPtrAllocatorImpl<AllocatorT, SlabSize, SizeThreshold, GrowthDelay,
+                     MinAlign>::AllocateSlow(size_t Size, size_t SizeToAllocate,
+                                             Align Alignment) {
+  // If Size is really big, allocate a separate slab for it.
+  size_t PaddedSize = SizeToAllocate + Alignment.value() - 1;
+  if (PaddedSize > SizeThreshold) {
+    void *NewSlab =
+        this->getAllocator().Allocate(PaddedSize, alignof(std::max_align_t));
+    // We own the new slab and don't want anyone reading anyting other than
+    // pieces returned from this method.  So poison the whole slab.
+    __asan_poison_memory_region(NewSlab, PaddedSize);
+    CustomSizedSlabs.push_back(std::make_pair(NewSlab, PaddedSize));
+
+    uintptr_t AlignedAddr = alignAddr(NewSlab, Alignment);
+    assert(AlignedAddr + Size <= (uintptr_t)NewSlab + PaddedSize);
+    char *AlignedPtr = (char *)AlignedAddr;
+    __msan_allocated_memory(AlignedPtr, Size);
+    __asan_unpoison_memory_region(AlignedPtr, Size);
+    return AlignedPtr;
+  }
+
+  // Otherwise, start a new slab and try again.
+  StartNewSlab();
+  uintptr_t AlignedAddr = alignAddr(CurPtr, Alignment);
+  assert(AlignedAddr + SizeToAllocate < EndSentinel &&
+         "Unable to allocate memory!");
+  char *AlignedPtr = (char *)AlignedAddr;
+  CurPtr = AlignedPtr + SizeToAllocate;
+  __msan_allocated_memory(AlignedPtr, Size);
+  __asan_unpoison_memory_region(AlignedPtr, Size);
+  return AlignedPtr;
+}
+
+template <typename AllocatorT, size_t SlabSize, size_t SizeThreshold,
+          size_t GrowthDelay, size_t MinAlign>
+std::optional<int64_t>
+BumpPtrAllocatorImpl<AllocatorT, SlabSize, SizeThreshold, GrowthDelay,
+                     MinAlign>::identifyObject(const void *Ptr) {
+  const char *P = static_cast<const char *>(Ptr);
+  int64_t InSlabIdx = 0;
+  for (size_t Idx = 0, E = Slabs.size(); Idx < E; Idx++) {
+    const char *S = static_cast<const char *>(Slabs[Idx]);
+    if (P >= S && P < S + computeSlabSize(Idx))
+      return InSlabIdx + static_cast<int64_t>(P - S);
+    InSlabIdx += static_cast<int64_t>(computeSlabSize(Idx));
+  }
+
+  // Use negative index to denote custom sized slabs.
+  int64_t InCustomSizedSlabIdx = -1;
+  for (const auto &Slab : CustomSizedSlabs) {
+    const char *S = static_cast<const char *>(Slab.first);
+    size_t Size = Slab.second;
+    if (P >= S && P < S + Size)
+      return InCustomSizedSlabIdx - static_cast<int64_t>(P - S);
+    InCustomSizedSlabIdx -= static_cast<int64_t>(Size);
+  }
+  return std::nullopt;
+}
+
+template <typename AllocatorT, size_t SlabSize, size_t SizeThreshold,
+          size_t GrowthDelay, size_t MinAlign>
+size_t BumpPtrAllocatorImpl<AllocatorT, SlabSize, SizeThreshold, GrowthDelay,
+                            MinAlign>::getTotalMemory() const {
+  size_t TotalMemory = 0;
+  for (auto I = Slabs.begin(), E = Slabs.end(); I != E; ++I)
+    TotalMemory += computeSlabSize(std::distance(Slabs.begin(), I));
+  for (const auto &PtrAndSize : CustomSizedSlabs)
+    TotalMemory += PtrAndSize.second;
+  return TotalMemory;
+}
+
+template <typename AllocatorT, size_t SlabSize, size_t SizeThreshold,
+          size_t GrowthDelay, size_t MinAlign>
+void BumpPtrAllocatorImpl<AllocatorT, SlabSize, SizeThreshold, GrowthDelay,
+                          MinAlign>::StartNewSlab() {
+  size_t AllocatedSlabSize = computeSlabSize(Slabs.size());
+
+  void *NewSlab = this->getAllocator().Allocate(AllocatedSlabSize,
+                                                alignof(std::max_align_t));
+  // We own the new slab and don't want anyone reading anything other than
+  // pieces returned from this method.  So poison the whole slab.
+  __asan_poison_memory_region(NewSlab, AllocatedSlabSize);
+
+  Slabs.push_back(NewSlab);
+  CurPtr = (char *)(NewSlab);
+  EndSentinel = uintptr_t(NewSlab) + AllocatedSlabSize + 1;
+}
+
+template <typename AllocatorT, size_t SlabSize, size_t SizeThreshold,
+          size_t GrowthDelay, size_t MinAlign>
+void BumpPtrAllocatorImpl<AllocatorT, SlabSize, SizeThreshold, GrowthDelay,
+                          MinAlign>::DeallocateSlabs(SmallVectorImpl<void *>::iterator I,
+                                                     SmallVectorImpl<void *>::iterator E) {
+  for (; I != E; ++I) {
+    size_t AllocatedSlabSize = computeSlabSize(std::distance(Slabs.begin(), I));
+    this->getAllocator().Deallocate(*I, AllocatedSlabSize,
+                                    alignof(std::max_align_t));
+  }
+}
+
+template <typename AllocatorT, size_t SlabSize, size_t SizeThreshold,
+          size_t GrowthDelay, size_t MinAlign>
+void BumpPtrAllocatorImpl<AllocatorT, SlabSize, SizeThreshold, GrowthDelay,
+                          MinAlign>::DeallocateCustomSizedSlabs() {
+  for (auto &PtrAndSize : CustomSizedSlabs) {
+    void *Ptr = PtrAndSize.first;
+    size_t Size = PtrAndSize.second;
+    this->getAllocator().Deallocate(Ptr, Size, alignof(std::max_align_t));
+  }
+}
+
+extern template class LLVM_TEMPLATE_ABI BumpPtrAllocatorImpl<>;
+extern template class LLVM_TEMPLATE_ABI
+    BumpPtrAllocatorImpl<MallocAllocator, 4096, 4096, 128, 1>;
 
 /// The standard BumpPtrAllocator which just uses the default template
 /// parameters.

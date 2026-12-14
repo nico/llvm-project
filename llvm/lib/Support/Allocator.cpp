@@ -43,4 +43,8 @@ unsigned claimPerThreadAllocatorId() {
 }
 } // namespace parallel::detail
 
+template class LLVM_EXPORT_TEMPLATE BumpPtrAllocatorImpl<>;
+template class LLVM_EXPORT_TEMPLATE
+    BumpPtrAllocatorImpl<MallocAllocator, 4096, 4096, 128, 1>;
+
 } // namespace llvm
