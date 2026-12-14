@@ -1598,6 +1598,16 @@ public:
 
   ValueHandleBase **getAddress() { return &Head; }
 
+  // Inspect the TaggedPtr in *Slot without modifying it.
+  static TaggedPtr peek(ValueHandleBase *const *Slot) {
+    return TaggedPtr::getFromOpaqueValue(*Slot);
+  }
+
+  static ValueHandleHead *fromHeadAddress(ValueHandleBase **Addr) {
+    static_assert(offsetof(ValueHandleHead, Head) == 0);
+    return reinterpret_cast<ValueHandleHead *>(Addr);
+  }
+
   // Replace the pointer in *Slot with NewPtr while preserving its tag bit,
   // and return the old TaggedPtr.
   static TaggedPtr exchange(ValueHandleBase **Slot, ValueHandleBase *NewPtr) {
@@ -1609,6 +1619,9 @@ public:
   }
 
   ValueHandleHead() = default;
+  explicit ValueHandleHead(ValueHandleBase *Initial)
+      : Head(static_cast<ValueHandleBase *>(
+            TaggedPtr(Initial, true).getOpaqueValue())) {}
   ValueHandleHead(ValueHandleHead &&Other) noexcept;
   ValueHandleHead &operator=(ValueHandleHead &&) = delete;
   ValueHandleHead(const ValueHandleHead &) = delete;

@@ -1184,14 +1184,22 @@ void ValueHandleBase::AddToExistingUseListAfter(ValueHandleBase *List) {
 }
 
 void ValueHandleBase::AddToUseList() {
-  assert(getValPtr() && "Null pointer doesn't have a use list!");
+  Value *V = getValPtr();
+  assert(V && "Null pointer doesn't have a use list!");
 
-  LLVMContextImpl *pImpl = getValPtr()->getContext().pImpl;
-  ValueHandleHead &Entry = pImpl->ValueHandles[getValPtr()];
-  assert(getValPtr()->hasValueHandle() == (Entry.get() != nullptr) &&
+  LLVMContextImpl *pImpl = V->getContext().pImpl;
+  if (!V->HasValueHandle) {
+    ValueHandleHead &Entry = pImpl->ValueHandles.emplaceUnique(V, this);
+    Next = nullptr;
+    setPrevPtr(Entry.getAddress());
+    V->HasValueHandle = true;
+    return;
+  }
+
+  auto I = pImpl->ValueHandles.find(V);
+  assert(I != pImpl->ValueHandles.end() && I->second.get() != nullptr &&
          "HasValueHandle and ValueHandles out of sync!");
-  AddToExistingUseList(Entry.getAddress());
-  getValPtr()->HasValueHandle = true;
+  AddToExistingUseList(I->second.getAddress());
 }
 
 void ValueHandleBase::RemoveFromUseList() {
@@ -1200,9 +1208,11 @@ void ValueHandleBase::RemoveFromUseList() {
 
   // Unlink this from its use list.
   ValueHandleBase **PrevPtr = getPrevPtr();
-  auto [OldPtr, IsHead] = ValueHandleHead::exchange(PrevPtr, Next);
-  assert(OldPtr == this && "List invariant broken");
   if (Next) {
+    auto [OldPtr, IsHead] = ValueHandleHead::exchange(PrevPtr, Next);
+    (void)OldPtr;
+    (void)IsHead;
+    assert(OldPtr == this && "List invariant broken");
     assert(Next->getPrevPtr() == &Next && "List invariant broken");
     Next->setPrevPtr(PrevPtr);
     return;
@@ -1210,11 +1220,18 @@ void ValueHandleBase::RemoveFromUseList() {
 
   // If the Next pointer was null, then it is possible that this was the last
   // ValueHandle watching VP.  If so, delete its entry from the ValueHandles
-  // map.
+  // map directly via PrevPtr without re-probing.
+  auto [OldPtr, IsHead] = ValueHandleHead::peek(PrevPtr);
+  (void)OldPtr;
+  assert(OldPtr == this && "List invariant broken");
   if (IsHead) {
-    LLVMContextImpl *pImpl = getValPtr()->getContext().pImpl;
-    pImpl->ValueHandles.erase(getValPtr());
-    getValPtr()->HasValueHandle = false;
+    Value *V = getValPtr();
+    LLVMContextImpl *pImpl = V->getContext().pImpl;
+    pImpl->ValueHandles.eraseByValuePtr(
+        ValueHandleHead::fromHeadAddress(PrevPtr));
+    V->HasValueHandle = false;
+  } else {
+    *PrevPtr = nullptr;
   }
 }
 

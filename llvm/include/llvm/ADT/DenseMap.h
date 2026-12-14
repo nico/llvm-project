@@ -939,6 +939,45 @@ public:
   }
   void erase(iterator I) { eraseFromFilledBucket(&*I); }
 
+  /// Erase the entry whose mapped value lives at \p ValPtr without re-probing,
+  /// for callers that already hold a pointer into the map's bucket storage.
+  void eraseByValuePtr(ValueT *ValPtr) {
+    static_assert(std::is_standard_layout_v<BucketT>,
+                  "BucketT must be standard-layout");
+    auto *TheBucket = reinterpret_cast<BucketT *>(
+        reinterpret_cast<char *>(ValPtr) - offsetof(BucketT, second));
+    assert(TheBucket >= getBuckets() &&
+           TheBucket < getBuckets() + getNumBuckets() &&
+           "ValPtr does not belong to this DenseMap");
+    eraseFromFilledBucket(TheBucket);
+  }
+
+  /// Insert a key known not to be present in the map, skipping key comparisons
+  /// during probing. Returns a reference to the newly constructed value.
+  template <typename KeyArgT, typename... Ts>
+  ValueT &emplaceUnique(KeyArgT &&Key, Ts &&...Args) {
+    assert(!doFind(Key) && "emplaceUnique called with duplicate key");
+    incrementEpoch();
+    unsigned NewNumEntries = getNumEntries() + 1;
+    unsigned NumBuckets = getNumBuckets();
+    if (LLVM_UNLIKELY(NewNumEntries * 4 >= NumBuckets * 3)) {
+      grow(NumBuckets * 2);
+      NumBuckets = getNumBuckets();
+    }
+    BucketT *BucketsPtr = getBuckets();
+    UsedT *U = getUsed();
+    const unsigned Mask = NumBuckets - 1;
+    unsigned BucketNo = KeyInfoT::getHashValue(Key) & Mask;
+    while (llvm::densemap::detail::used(U, BucketNo))
+      BucketNo = (BucketNo + 1) & Mask;
+    llvm::densemap::detail::setUsed(U, BucketNo);
+    incrementNumEntries();
+    BucketT *TheBucket = BucketsPtr + BucketNo;
+    ::new (&TheBucket->getFirst()) KeyT(std::forward<KeyArgT>(Key));
+    ::new (&TheBucket->getSecond()) ValueT(std::forward<Ts>(Args)...);
+    return TheBucket->getSecond();
+  }
+
   /// Remove entries that match the given predicate. \p Pred is invoked
   /// with a reference to each live bucket and must not access the map being
   /// modified. This is the safe replacement for erase-while-iterating.
