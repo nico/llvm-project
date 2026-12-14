@@ -163,14 +163,21 @@ LLVM_DUMP_METHOD void Function::dump(llvm::raw_ostream &OS,
 
   struct OpText {
     size_t Addr;
-    std::string Op;
+    llvm::StringRef Op;
     bool IsJump;
     bool CurrentOp = false;
     llvm::SmallVector<std::string> Args;
   };
 
-  auto PrintName = [](const char *Name) -> std::string {
-    return std::string(Name);
+  using ArgPrinter = std::string (*)(CodePtr &);
+  struct OpcodeDisasmInfo {
+    const char *Name;
+    ArgPrinter Printers[4];
+  };
+  static constexpr OpcodeDisasmInfo DisasmTable[] = {
+#define GET_DISASM
+#include "Opcodes.inc"
+#undef GET_DISASM
   };
 
   llvm::SmallVector<OpText> Code;
@@ -184,11 +191,11 @@ LLVM_DUMP_METHOD void Function::dump(llvm::raw_ostream &OS,
     Text.Addr = Addr;
     Text.IsJump = isJumpOpcode(Op);
     Text.CurrentOp = (PC == OpPC);
-    switch (Op) {
-#define GET_DISASM
-#include "Opcodes.inc"
-#undef GET_DISASM
-    }
+    const auto &Info = DisasmTable[static_cast<size_t>(Op)];
+    Text.Op = Info.Name;
+    for (ArgPrinter Printer : Info.Printers)
+      if (Printer)
+        Text.Args.push_back(Printer(PC));
     Code.push_back(Text);
     LongestOp = std::max(Text.Op.size(), LongestOp);
     LongestAddr = std::max(getNumDisplayWidth(Addr), LongestAddr);

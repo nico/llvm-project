@@ -227,14 +227,16 @@ void ClangOpcodesEmitter::EmitInterpFnList(raw_ostream &OS, StringRef N,
 void ClangOpcodesEmitter::EmitDisasm(raw_ostream &OS, StringRef N,
                                      const Record *R) {
   OS << "#ifdef GET_DISASM\n";
-  Enumerate(R, N, [R, &OS](ArrayRef<const Record *>, const Twine &ID) {
-    OS << "case OP_" << ID << ":\n";
-    OS << "  Text.Op = PrintName(\"" << ID << "\");\n";
-    for (const auto *Arg : R->getValueAsListOfDefs("Args"))
-      OS << "  Text.Args.push_back(printArg<" << Arg->getValueAsString("Name")
-         << ">(PC));\n";
-
-    OS << "  break;\n";
+  const auto &Args = R->getValueAsListOfDefs("Args");
+  assert(Args.size() <= 4 && "Increase OpcodeDisasmInfo::Printers capacity");
+  Enumerate(R, N, [&Args, &OS](ArrayRef<const Record *>, const Twine &ID) {
+    OS << "{\"" << ID << "\", {";
+    for (size_t I = 0, E = Args.size(); I != E; ++I) {
+      if (I != 0)
+        OS << ", ";
+      OS << "&printArg<" << Args[I]->getValueAsString("Name") << ">";
+    }
+    OS << "}},\n";
   });
   OS << "#endif\n";
 }
