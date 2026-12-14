@@ -5073,6 +5073,8 @@ public:
       return ExtInfo((Bits & ~CallConvMask) | (unsigned) cc);
     }
 
+    uint16_t getOpaqueValue() const { return Bits; }
+
     void Profile(llvm::FoldingSetNodeID &ID) const {
       ID.AddInteger(Bits);
     }

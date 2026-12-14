@@ -941,7 +941,7 @@ ASTContext::ASTContext(LangOptions &LOpts, SourceManager &SM,
       DependentSizedArrayTypes(this_()), DependentSizedExtVectorTypes(this_()),
       DependentAddressSpaceTypes(this_()), DependentVectorTypes(this_()),
       DependentSizedMatrixTypes(this_()),
-      FunctionProtoTypes(this_(), FunctionProtoTypesLog2InitSize),
+      FunctionProtoTypes(FunctionProtoTypesLog2InitSize),
       DependentTypeOfExprTypes(this_()), DependentDecltypeTypes(this_()),
       DependentPackIndexingTypes(this_()), TemplateSpecializationTypes(this_()),
       AttributedTypes(this_()), DependentBitIntTypes(this_()),
@@ -5165,6 +5165,171 @@ static bool isCanonicalExceptionSpecification(
   return false;
 }
 
+static uint32_t hashFunctionProtoType(
+    QualType ResultTy, ArrayRef<QualType> ArgArray,
+    const FunctionProtoType::ExtProtoInfo &EPI, const ASTContext &Ctx) {
+  auto Mix = [](uint64_t X) -> uint64_t {
+    X ^= X >> 30;
+    X *= 0xbf58476d1ce4e5b9ULL;
+    X ^= X >> 27;
+    X *= 0x94d049bb133111ebULL;
+    return X ^ (X >> 31);
+  };
+  auto Combine = [](uint64_t H, uint64_t V) -> uint64_t {
+    return H * 0x9e3779b97f4a7c15ULL + V + (H >> 27);
+  };
+
+  uint64_t PackedFlags =
+      (uint64_t(ArgArray.size()) << 32) |
+      (uint64_t(EPI.ExtInfo.getOpaqueValue()) << 16) |
+      (uint64_t(EPI.HasTrailingReturn) << 15) |
+      (uint64_t(EPI.CFIUncheckedCallee) << 14) |
+      (uint64_t(EPI.ExceptionSpec.Type) << 3) |
+      (uint64_t(EPI.RefQualifier) << 1) | uint64_t(EPI.Variadic);
+
+  uint64_t H = reinterpret_cast<uintptr_t>(ResultTy.getAsOpaquePtr());
+  H = Combine(H, PackedFlags);
+  if (uint64_t Q = EPI.TypeQuals.getAsOpaqueValue())
+    H = Combine(H, Q);
+  for (QualType Arg : ArgArray)
+    H = Combine(H, reinterpret_cast<uintptr_t>(Arg.getAsOpaquePtr()));
+
+  ExceptionSpecificationType EST = EPI.ExceptionSpec.Type;
+  if (LLVM_UNLIKELY(EST != EST_None && EST != EST_BasicNoexcept &&
+                    EST != EST_DynamicNone && EST != EST_MSAny &&
+                    EST != EST_NoThrow && EST != EST_Unparsed)) {
+    if (EST == EST_Dynamic) {
+      H = Combine(H, EPI.ExceptionSpec.Exceptions.size());
+      for (QualType Ex : EPI.ExceptionSpec.Exceptions)
+        H = Combine(H, reinterpret_cast<uintptr_t>(Ex.getAsOpaquePtr()));
+    } else if (EST == EST_NoexceptTrue || EST == EST_NoexceptFalse) {
+      H = Combine(
+          H, reinterpret_cast<uintptr_t>(EPI.ExceptionSpec.NoexceptExpr));
+    } else if (EST == EST_DependentNoexcept) {
+      llvm::FoldingSetNodeID NoexceptID;
+      EPI.ExceptionSpec.NoexceptExpr->Profile(NoexceptID, Ctx,
+                                              /*Canonical=*/true);
+      H = Combine(H, NoexceptID.computeHash());
+    } else if (EST == EST_Uninstantiated || EST == EST_Unevaluated) {
+      H = Combine(H, reinterpret_cast<uintptr_t>(
+                         EPI.ExceptionSpec.SourceDecl->getCanonicalDecl()));
+    }
+  }
+
+  if (LLVM_UNLIKELY(EPI.ExtParameterInfos != nullptr)) {
+    for (size_t I = 0, E = ArgArray.size(); I != E; ++I)
+      H = Combine(H, EPI.ExtParameterInfos[I].getOpaqueValue());
+  }
+
+  if (LLVM_UNLIKELY(EPI.requiresFunctionProtoTypeExtraBitfields())) {
+    if (!EPI.ExtraAttributeInfo.CFISalt.empty())
+      H = Combine(H, llvm::hash_value(EPI.ExtraAttributeInfo.CFISalt));
+    auto Effects = EPI.FunctionEffects.effects();
+    auto Conds = EPI.FunctionEffects.conditions();
+    bool HasConds = !Conds.empty();
+    unsigned ExtraFlags = (Effects.size() << 14) | (HasConds << 13) |
+                          (EPI.RISCVAttributes << 10) |
+                          EPI.AArch64SMEAttributes;
+    H = Combine(H, ExtraFlags);
+    for (size_t Idx = 0, E = Effects.size(); Idx != E; ++Idx) {
+      H = Combine(H, Effects[Idx].toOpaqueInt32());
+      if (HasConds)
+        H = Combine(H, reinterpret_cast<uintptr_t>(Conds[Idx].getCondition()));
+    }
+  }
+
+  uint32_t Hash = static_cast<uint32_t>(Mix(H));
+  return Hash == llvm::FoldingSetNodeIDRef::NotAHash ? 1 : Hash;
+}
+
+static LLVM_ATTRIBUTE_NOINLINE bool isEqualFunctionProtoTypeSlow(
+    const FunctionProtoType &N, ArrayRef<QualType> ArgArray,
+    const FunctionProtoType::ExtProtoInfo &EPI, bool HasExtraBitfields,
+    const ASTContext &Ctx) {
+  ExceptionSpecificationType EST = EPI.ExceptionSpec.Type;
+  if (EST == EST_Dynamic) {
+    if (N.exceptions() != EPI.ExceptionSpec.Exceptions)
+      return false;
+  } else if (EST == EST_NoexceptTrue || EST == EST_NoexceptFalse) {
+    if (N.getNoexceptExpr() != EPI.ExceptionSpec.NoexceptExpr)
+      return false;
+  } else if (EST == EST_DependentNoexcept) {
+    if (N.getNoexceptExpr() != EPI.ExceptionSpec.NoexceptExpr) {
+      llvm::FoldingSetNodeID ID1, ID2;
+      N.getNoexceptExpr()->Profile(ID1, Ctx, /*Canonical=*/true);
+      EPI.ExceptionSpec.NoexceptExpr->Profile(ID2, Ctx, /*Canonical=*/true);
+      if (ID1 != ID2)
+        return false;
+    }
+  } else if (EST == EST_Uninstantiated || EST == EST_Unevaluated) {
+    if (N.getExceptionSpecDecl()->getCanonicalDecl() !=
+        EPI.ExceptionSpec.SourceDecl->getCanonicalDecl())
+      return false;
+  }
+
+  if (EPI.ExtParameterInfos) {
+    auto NodeInfos = N.getExtParameterInfos();
+    for (size_t I = 0, E = ArgArray.size(); I != E; ++I)
+      if (NodeInfos[I] != EPI.ExtParameterInfos[I])
+        return false;
+  }
+
+  if (HasExtraBitfields) {
+    if (N.getRISCVAttributes() != EPI.RISCVAttributes ||
+        N.getAArch64SMEAttributes() != EPI.AArch64SMEAttributes ||
+        N.getExtraAttributeInfo().CFISalt != EPI.ExtraAttributeInfo.CFISalt)
+      return false;
+    auto NodeEffects = N.getFunctionEffects();
+    auto NodeFx = NodeEffects.effects();
+    auto NodeConds = NodeEffects.conditions();
+    auto KeyFx = EPI.FunctionEffects.effects();
+    auto KeyConds = EPI.FunctionEffects.conditions();
+    if (NodeFx.size() != KeyFx.size() || NodeConds.empty() != KeyConds.empty())
+      return false;
+    bool HasConds = !KeyConds.empty();
+    for (size_t Idx = 0, E = KeyFx.size(); Idx != E; ++Idx) {
+      if (NodeFx[Idx].toOpaqueInt32() != KeyFx[Idx].toOpaqueInt32())
+        return false;
+      if (HasConds && NodeConds[Idx].getCondition() !=
+                          KeyConds[Idx].getCondition())
+        return false;
+    }
+  }
+  return true;
+}
+
+static inline bool isEqualFunctionProtoType(
+    const FunctionProtoType &N, bool NodeHasExtraBitfields, QualType ResultTy,
+    ArrayRef<QualType> ArgArray, const FunctionProtoType::ExtProtoInfo &EPI,
+    const ASTContext &Ctx) {
+  if (N.getNumParams() != ArgArray.size() || N.getReturnType() != ResultTy ||
+      N.getExtInfo() != EPI.ExtInfo ||
+      N.getExceptionSpecType() != EPI.ExceptionSpec.Type ||
+      N.isVariadic() != EPI.Variadic ||
+      N.getRefQualifier() != EPI.RefQualifier ||
+      N.hasTrailingReturn() != EPI.HasTrailingReturn ||
+      N.hasCFIUncheckedCallee() != EPI.CFIUncheckedCallee ||
+      N.getMethodQuals() != EPI.TypeQuals ||
+      N.hasExtParameterInfos() != (EPI.ExtParameterInfos != nullptr) ||
+      NodeHasExtraBitfields != EPI.requiresFunctionProtoTypeExtraBitfields())
+    return false;
+
+  const QualType *NodeParams = N.param_type_begin();
+  for (size_t I = 0, E = ArgArray.size(); I != E; ++I)
+    if (NodeParams[I] != ArgArray[I])
+      return false;
+
+  ExceptionSpecificationType EST = EPI.ExceptionSpec.Type;
+  if (LLVM_LIKELY((EST == EST_None || EST == EST_BasicNoexcept ||
+                   EST == EST_DynamicNone || EST == EST_MSAny ||
+                   EST == EST_NoThrow || EST == EST_Unparsed) &&
+                  !N.hasExtParameterInfos() && !NodeHasExtraBitfields))
+    return true;
+
+  return isEqualFunctionProtoTypeSlow(N, ArgArray, EPI, NodeHasExtraBitfields,
+                                      Ctx);
+}
+
 QualType ASTContext::getFunctionTypeInternal(
     QualType ResultTy, ArrayRef<QualType> ArgArray,
     const FunctionProtoType::ExtProtoInfo &EPI, bool OnlyWantCanonical) const {
@@ -5172,15 +5337,17 @@ QualType ASTContext::getFunctionTypeInternal(
 
   // Unique functions, to guarantee there is only one function of a particular
   // structure.
-  llvm::FoldingSetNodeID ID;
-  FunctionProtoType::Profile(ID, ResultTy, ArgArray.begin(), NumArgs, EPI,
-                             *this);
+  uint32_t Hash = hashFunctionProtoType(ResultTy, ArgArray, EPI, *this);
+  auto IsMatch = [&](const FunctionProtoType &N) {
+    return isEqualFunctionProtoType(N, N.hasExtraBitfields(), ResultTy,
+                                    ArgArray, EPI, *this);
+  };
 
   QualType Canonical;
   bool Unique = false;
 
   llvm::FoldingSetInsertToken Token;
-  if (FunctionProtoType *FPT = FunctionProtoTypes.lookup(ID, Token)) {
+  if (FunctionProtoType *FPT = FunctionProtoTypes.lookup(Hash, Token, IsMatch)) {
     QualType Existing = QualType(FPT, 0);
 
     // If we find a pre-existing equivalent FunctionProtoType, we can just reuse
@@ -5277,7 +5444,8 @@ QualType ASTContext::getFunctionTypeInternal(
         getFunctionTypeInternal(CanResultTy, CanonicalArgs, CanonicalEPI, true);
 
     // Get the new insert position for the node we care about.
-    FunctionProtoType *NewIP = FunctionProtoTypes.lookup(ID, Token);
+    FunctionProtoType *NewIP =
+        FunctionProtoTypes.lookup(Hash, Token, IsMatch);
     assert(!NewIP && "Shouldn't be in the map!"); (void)NewIP;
   }
 
@@ -5303,8 +5471,12 @@ QualType ASTContext::getFunctionTypeInternal(
   FunctionProtoType::ExtProtoInfo newEPI = EPI;
   new (FTP) FunctionProtoType(ResultTy, ArgArray, Canonical, newEPI);
   addType(FTP);
-  if (!Unique)
+  if (!Unique) {
+    assert(hashFunctionProtoType(FTP->getReturnType(), FTP->getParamTypes(),
+                                 FTP->getExtProtoInfo(), *this) == Hash &&
+           "FTP does not hash identically to lookup key");
     FunctionProtoTypes.insert(FTP, Token);
+  }
   if (!EPI.FunctionEffects.empty())
     AnyFunctionEffects = true;
   return QualType(FTP, 0);

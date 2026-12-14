@@ -300,8 +300,25 @@ class ASTContext : public RefCountedBase<ASTContext> {
   mutable llvm::ContextualFoldingSet<DependentSizedMatrixType, ASTContext &>
       DependentSizedMatrixTypes;
   mutable llvm::FoldingSet<FunctionNoProtoType> FunctionNoProtoTypes;
-  mutable llvm::ContextualFoldingSet<FunctionProtoType, ASTContext&>
-    FunctionProtoTypes;
+  class FunctionProtoTypeSet : public llvm::FoldingSetBase {
+  public:
+    explicit FunctionProtoTypeSet(unsigned Log2InitSize)
+        : FoldingSetBase(Log2InitSize) {}
+
+    template <typename MatchFn>
+    FunctionProtoType *lookup(uint32_t Hash, llvm::FoldingSetInsertToken &Token,
+                              MatchFn IsMatch) {
+      return static_cast<FunctionProtoType *>(
+          probe(Hash, Token, [&](llvm::FoldingSetNode *N) {
+            return IsMatch(*static_cast<const FunctionProtoType *>(N));
+          }));
+    }
+
+    void insert(FunctionProtoType *N, llvm::FoldingSetInsertToken Token) {
+      FoldingSetBase::insert(N, Token);
+    }
+  };
+  mutable FunctionProtoTypeSet FunctionProtoTypes;
   mutable llvm::ContextualFoldingSet<DependentTypeOfExprType, ASTContext &>
       DependentTypeOfExprTypes;
   mutable llvm::ContextualFoldingSet<DependentDecltypeType, ASTContext &>
