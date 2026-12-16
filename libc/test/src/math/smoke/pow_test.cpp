@@ -20,6 +20,7 @@
 #include "src/__support/macros/attributes.h"
 #include "src/__support/macros/optimization.h"
 #include "src/__support/math/pow_double_eval.h"
+#include "src/__support/math/pow_double_eval_fast.h"
 #include "src/math/pow.h"
 #include "test/UnitTest/FPMatcher.h"
 #include "test/UnitTest/RoundingModeUtils.h"
@@ -36,6 +37,10 @@ using LIBC_NAMESPACE::fputil::testing::RoundingMode;
 
 LIBC_NOINLINE double pow_double_eval(double x, double y) {
   return LIBC_NAMESPACE::math::double_eval::pow(x, y);
+}
+
+LIBC_NOINLINE double pow_double_eval_fast(double x, double y) {
+  return LIBC_NAMESPACE::math::double_eval_fast::pow(x, y);
 }
 
 class PowTest : public LIBC_NAMESPACE::testing::FPTest<double> {
@@ -296,12 +301,10 @@ public:
       // 2^-1076):
       EXPECT_FP_EQ_WITH_EXCEPTION(expected_pos_ovf, func(4.0, 512.0),
                                   FE_OVERFLOW | FE_INEXACT);
-      if (tolerance == 0)
-        EXPECT_MATH_ERRNO(ERANGE);
+      EXPECT_MATH_ERRNO(ERANGE);
       EXPECT_FP_EQ_WITH_EXCEPTION(expected_pos_udf, func(4.0, -538.0),
                                   FE_UNDERFLOW | FE_INEXACT);
-      if (tolerance == 0)
-        EXPECT_MATH_ERRNO(ERANGE);
+      EXPECT_MATH_ERRNO(ERANGE);
 
       // Fast-path hi >= 1024 overflow when Ziv's test passes (y * log2(|x|) ~
       // 1024.55 in (1024, 1025), odd integer y = 667):
@@ -329,13 +332,11 @@ public:
       EXPECT_FP_EQ_WITH_EXCEPTION(expected_pos_udf,
                                   func(0x1.27867770a2afep-1, 0x1.534p+10),
                                   FE_UNDERFLOW | FE_INEXACT);
-      if (tolerance == 0)
-        EXPECT_MATH_ERRNO(ERANGE);
+      EXPECT_MATH_ERRNO(ERANGE);
       EXPECT_FP_EQ_WITH_EXCEPTION(expected_neg_udf,
                                   func(-0x1.27867770a2afep-1, 0x1.534p+10),
                                   FE_UNDERFLOW | FE_INEXACT);
-      if (tolerance == 0)
-        EXPECT_MATH_ERRNO(ERANGE);
+      EXPECT_MATH_ERRNO(ERANGE);
 
       // Extreme |y| >= Y_UPPER_BOUND overflow and underflow in
       // check_exceptional_cases:
@@ -354,8 +355,7 @@ public:
       EXPECT_MATH_ERRNO(ERANGE);
       EXPECT_FP_EQ_WITH_EXCEPTION(expected_pos_ovf, func(0x1.0p512, 2.0),
                                   FE_OVERFLOW | FE_INEXACT);
-      if (tolerance == 0)
-        EXPECT_MATH_ERRNO(ERANGE);
+      EXPECT_MATH_ERRNO(ERANGE);
       EXPECT_FP_EQ_WITH_EXCEPTION(expected_pos_udf, func(min_normal, 2.0),
                                   FE_UNDERFLOW | FE_INEXACT);
       EXPECT_MATH_ERRNO(ERANGE);
@@ -581,6 +581,7 @@ public:
 
 LIST_POW_TESTS(Default, LIBC_NAMESPACE::pow, TOLERANCE);
 LIST_POW_TESTS(DoubleEval, pow_double_eval, TOLERANCE);
+LIST_POW_TESTS(DoubleEvalFast, pow_double_eval_fast, /*tolerance=*/1);
 
 #ifndef LIBC_MATH_HAS_SKIP_ACCURATE_PASS
 TEST_F(LlvmLibcPowTestDefault, HardToRound) {
