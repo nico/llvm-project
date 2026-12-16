@@ -47,6 +47,10 @@ LIBC_NOINLINE double pow_double_eval_fast(double x, double y) {
   return LIBC_NAMESPACE::math::double_eval_fast::pow(x, y);
 }
 
+LIBC_NOINLINE double pow_double_eval_small(double x, double y) {
+  return LIBC_NAMESPACE::math::double_eval_small::pow(x, y);
+}
+
 class PowTest : public LIBC_NAMESPACE::testing::FPTest<double> {
 public:
   void test_tricky_inputs(double (*func)(double, double), double ulp_tolerance,
@@ -188,4 +192,6 @@ LIST_POW_TESTS(Default, LIBC_NAMESPACE::pow, /*ulp_tolerance=*/TOLERANCE + 0.5,
 LIST_POW_TESTS(DoubleEval, pow_double_eval, /*ulp_tolerance=*/TOLERANCE + 0.5,
                /*all_rounding=*/ALL_ROUNDING);
 LIST_POW_TESTS(DoubleEvalFast, pow_double_eval_fast, /*ulp_tolerance=*/1.5,
+               /*all_rounding=*/false);
+LIST_POW_TESTS(DoubleEvalSmall, pow_double_eval_small, /*ulp_tolerance=*/1.5,
                /*all_rounding=*/false);
