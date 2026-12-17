@@ -1140,6 +1140,9 @@ void ObjCStubsSection::addEntry(Symbol *sym) {
       // Preserve effective import weakness from a classref or a weak library.
       // Otherwise, an unreferenced class still defaults to a strong import.
       dysym->reference(dysym->isWeakRef() ? RefState::Weak : RefState::Strong);
+      if (!dysym->isDynamicLookup())
+        dysym->getFile()->refState =
+            std::max(dysym->getFile()->refState, dysym->getRefState());
       in.got->addEntry(dysym);
     } else if (needsBinding(classSym)) {
       // Interposable or weak definitions in this image.

@@ -75,6 +75,16 @@
 # RUN: llvm-nm -m %t/bare.out | FileCheck %s --check-prefix=STRONG-NM
 # RUN: llvm-objdump --macho --chained-fixups %t/bare.out | FileCheck %s --check-prefix=STRONG-CHAIN
 
+# A bare class stub is a strong reference to the dylib too, so a weak reference
+# to some other symbol must not make the dylib weak, in either link order.
+# RUN: llvm-mc -filetype=obj -triple=arm64-apple-darwin %t/weak-other.s -o %t/weak-other.o
+# RUN: %lld -arch arm64 -dead_strip -o %t/obj-first.out %t/bare.o %t/weak-other.o %t/libFuture.dylib
+# RUN: llvm-objdump --macho --private-headers %t/obj-first.out | FileCheck %s --check-prefix=LOAD
+# RUN: %lld -arch arm64 -dead_strip -o %t/dylib-first.out %t/libFuture.dylib %t/bare.o %t/weak-other.o
+# RUN: llvm-objdump --macho --private-headers %t/dylib-first.out | FileCheck %s --check-prefix=LOAD
+
+# LOAD: cmd LC_LOAD_DYLIB{{[[:space:]]+}}cmdsize {{[0-9]+}}{{[[:space:]]+}}name @rpath/libFuture.dylib
+
 # An explicitly weak dylib still controls effective import weakness, including
 # symbols also referenced strongly by an ordinary object.
 # RUN: %lld -arch arm64 -dead_strip -fixup_chains -objc_stubs_fast \
@@ -145,10 +155,22 @@ _objc_msgSend:
   ret
 .subsections_via_symbols
 
+#--- weak-other.s
+.weak_reference _other
+.section __DATA,__data
+.globl _weak_other
+.no_dead_strip _weak_other
+.p2align 3
+_weak_other:
+  .quad _other
+.subsections_via_symbols
+
 #--- dylib.s
 .data
-.globl _OBJC_CLASS_$_FutureClass
+.globl _OBJC_CLASS_$_FutureClass, _other
 _OBJC_CLASS_$_FutureClass:
+  .quad 0
+_other:
   .quad 0
 
 .text
