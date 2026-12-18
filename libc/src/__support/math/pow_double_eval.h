@@ -86,6 +86,59 @@ LIBC_INLINE_VAR constexpr double POW_ERR_M =
 LIBC_INLINE_VAR constexpr double POW_ERR_C =
     TargetCpuHasFma<double>::VALUE ? 0x1.4p-64 : 0x1.0p-63;
 
+// Floating point constants of the fast pass, in the order the fast pass uses
+// them. They are gathered in one table and read through
+// details::load_constants_from(), so that targets where materializing a double
+// constant is expensive can load them pairwise from a single base address.
+struct PowCrConsts {
+  // Mantissa mask (bit pattern 0x000f'ffff'ffff'ffff) and 1.0, to extract m_x.
+  double mant_mask;
+  double one;
+  // log(1 + dx) polynomial and log(2) split, see log_eval.
+  double log_coeffs[7];
+  double log_2_hi;
+  double log_2_lo;
+  // Range reduction of y * log(x), see exp2_pow_eval.
+  double log2_e_scale;
+  double round_bias;
+  double round_shift;
+  double err_m;
+  double err_c;
+  double mlog_2_hi;
+  double mlog_2_lo;
+  // exp(u) polynomial, see exp2_mant_eval.
+  double exp_coeffs[4];
+};
+
+// -2^-7 * log(2) for the reduction of y * log(x): a full double-double with
+// FMA, and split so that kd * POW_MLOG_2_HI is exact without it.
+LIBC_INLINE_VAR constexpr double POW_MLOG_2_HI =
+    TargetCpuHasFma<double>::VALUE
+        ? -double_eval::LOG_2_DD.hi * exp_fast_internal::EXP_SCALE_INV
+        : exp_fast_internal::MLOG_2_EXP2_HI;
+LIBC_INLINE_VAR constexpr double POW_MLOG_2_LO =
+    TargetCpuHasFma<double>::VALUE
+        ? -double_eval::LOG_2_DD.lo * exp_fast_internal::EXP_SCALE_INV
+        : exp_fast_internal::MLOG_2_EXP2_MID;
+
+LIBC_INLINE_VAR constexpr PowCrConsts POW_CR_CONSTS = {
+    0x0.fffffffffffffp-1022, // mant_mask
+    1.0,                     // one
+    {POW_LOG_COEFFS[0], POW_LOG_COEFFS[1], POW_LOG_COEFFS[2], POW_LOG_COEFFS[3],
+     POW_LOG_COEFFS[4], POW_LOG_COEFFS[5], POW_LOG_COEFFS[6]},
+    common_constants_internal::LOG_2_HI,
+    common_constants_internal::LOG_2_LO,
+    exp_fast_internal::EXP_SCALE * double_eval::LOG2_E_DD.hi, // log2_e_scale
+    double_eval::ROUND_BIAS,
+    double_eval::ROUND_SHIFT,
+    POW_ERR_M,
+    POW_ERR_C,
+    POW_MLOG_2_HI,
+    POW_MLOG_2_LO,
+    {exp_fast_internal::EXP_P_COEFFS[0], exp_fast_internal::EXP_P_COEFFS[1],
+     exp_fast_internal::EXP_P_COEFFS[2], exp_fast_internal::EXP_P_COEFFS[3]},
+};
+
 // Fast checks for special inputs:
 //   x = 0, +-1, 2^k, 10, +-inf
 //   y = 0, 1, 2, 0.5
@@ -187,24 +240,25 @@ LIBC_ALWAYS_INLINE cpp::optional<double> check_special_inputs(double x,
 //   - idx_x: 7 leading fractional bits of x as the index for range reduction.
 //   - e_x_log: adjusted exponent value of x,
 //     e_x_log = e_x + (idx_x == 127 ? 1 : 0) in [-1074, 1024]
-LIBC_ALWAYS_INLINE DoubleDouble log_eval(double e_x_log, double x, uint64_t x_u,
+LIBC_ALWAYS_INLINE DoubleDouble log_eval(const PowCrConsts &c, double e_x_log,
+                                         double x, uint64_t x_u,
                                          unsigned idx_x) {
   using namespace common_constants_internal;
 
   // Range reduction dx = RD[idx_x] * m_x - 1 and leading terms dx - 0.5 * dx^2:
-  double dx = compute_dx(x, x_u, idx_x);
+  double dx = compute_dx(x, x_u, idx_x, c.mant_mask, c.one);
   DoubleDouble s = compute_dx_mhalf_dx2(dx);
 
   // Higher-order polynomial dx^3 * P(dx):
   double dx2 = dx * dx;
   double dx3 = dx2 * dx;
-  double p = fputil::estrin_polyeval(dx, POW_LOG_COEFFS);
+  double p = fputil::estrin_polyeval(dx, c.log_coeffs);
 
   // hi = e_x_log * LOG_2_HI + LOG_R_DD[idx_x].hi is exact for all
   // -1074 <= e_x_log <= 1024, and |hi| >= |s.hi| whenever hi != 0.
   DoubleDouble log_r = LOG_R_DD[idx_x];
-  double hi = fputil::multiply_add(e_x_log, LOG_2_HI, log_r.hi);
-  double lo = fputil::multiply_add(e_x_log, LOG_2_LO, log_r.lo);
+  double hi = fputil::multiply_add(e_x_log, c.log_2_hi, log_r.hi);
+  double lo = fputil::multiply_add(e_x_log, c.log_2_lo, log_r.lo);
 
   // Combine hi + s.hi + (dx^3 * P(dx) + lo) + s.lo and renormalize so
   // |log_x.lo| <= 1.5 * ulp(log_x.hi) for Ziv's error bound:
@@ -275,23 +329,18 @@ pow_cr_fallback(double z_hi, double y, double r_hi, double lo_u, double err_r,
 //     (e_x_int and is_neg unused); otherwise low 52 bits = x_mant with
 //     e_x_int in [-1074, 1023] and output sign is_neg.
 template <bool IS_NEG_POSSIBLE = false>
-LIBC_ALWAYS_INLINE double exp2_pow_eval(const DoubleDouble &log_x, double y,
-                                        uint64_t x_u,
-                                        [[maybe_unused]] int e_x_int = 0,
-                                        [[maybe_unused]] bool is_neg = false) {
+LIBC_ALWAYS_INLINE double
+exp2_pow_eval(const PowCrConsts &c, const DoubleDouble &log_x, double y,
+              uint64_t x_u, [[maybe_unused]] int e_x_int = 0,
+              [[maybe_unused]] bool is_neg = false) {
   using namespace double_eval;
 
   // Range reduction:
   //   y * log(|x|) = k * (2^-7 * log(2)) + u,  k = (hi << 7) + idx_y.
-  constexpr double LOG2_E_SCALE = exp_fast_internal::EXP_SCALE * LOG2_E_DD.hi;
-  constexpr double MLOG_2_HI_53 =
-      -LOG_2_DD.hi * exp_fast_internal::EXP_SCALE_INV;
-  constexpr double MLOG_2_LO_53 =
-      -LOG_2_DD.lo * exp_fast_internal::EXP_SCALE_INV;
-
-  double y_log2_e_scale = y * LOG2_E_SCALE;
+  double y_log2_e_scale = y * c.log2_e_scale;
   DoubleDouble z = fputil::mul_dd(y, log_x.hi);
-  double k_biased = fputil::multiply_add(y_log2_e_scale, log_x.hi, ROUND_BIAS);
+  double k_biased =
+      fputil::multiply_add(y_log2_e_scale, log_x.hi, c.round_bias);
 
   // Extract k, integer exponent hi, and table index idx_y:
   uint64_t k_bits = cpp::bit_cast<uint64_t>(k_biased);
@@ -300,7 +349,7 @@ LIBC_ALWAYS_INLINE double exp2_pow_eval(const DoubleDouble &log_x, double y,
            exp_fast_internal::EXP_N_BITS;
   unsigned idx_y = k_u32 & static_cast<unsigned>(exp_fast_internal::EXP_MASK);
 
-  double kd = fputil::fp_and(k_biased, ROUND_MASK) - ROUND_SHIFT;
+  double kd = fputil::fp_and(k_biased, ROUND_MASK) - c.round_shift;
 
   DoubleDouble exp2_mid = EXP2_MID[idx_y];
   if constexpr (IS_NEG_POSSIBLE) {
@@ -308,26 +357,25 @@ LIBC_ALWAYS_INLINE double exp2_pow_eval(const DoubleDouble &log_x, double y,
       exp2_mid = {-exp2_mid.lo, -exp2_mid.hi};
   }
 
-  double y_abs = fputil::fp_and(y, ABS_MASK);
-  double err_r = fputil::multiply_add(y_abs, POW_ERR_M, POW_ERR_C);
+  double err_r = fputil::multiply_add(fputil::abs(y), c.err_m, c.err_c);
 
   // Compute reduced argument u and evaluate 2^(idx_y * 2^-7) * exp(u):
   Exp2MantResult m;
   if constexpr (TargetCpuHasFma<double>::VALUE) {
-    double t1 = fputil::multiply_add(kd, MLOG_2_HI_53, z.hi); // exact
-    double d0 = fputil::multiply_add(kd, MLOG_2_LO_53, z.lo);
+    double t1 = fputil::multiply_add(kd, c.mlog_2_hi, z.hi); // exact
+    double d0 = fputil::multiply_add(kd, c.mlog_2_lo, z.lo);
     double d = fputil::multiply_add(y, log_x.lo, d0);
-    m = exp2_mant_eval</*LARGE_U_LO=*/true>(exp2_mid, {d, t1}, err_r);
+    m = exp2_mant_eval</*LARGE_U_LO=*/true>(exp2_mid, {d, t1}, err_r,
+                                            c.exp_coeffs);
   } else {
-    double t1 = fputil::multiply_add(kd, exp_fast_internal::MLOG_2_EXP2_HI,
-                                     z.hi); // exact
-    double t2 = kd * exp_fast_internal::MLOG_2_EXP2_MID;
+    double t1 = fputil::multiply_add(kd, c.mlog_2_hi, z.hi); // exact
+    double t2 = kd * c.mlog_2_lo;
     double u_hi = (t1 + SPLIT_30) - SPLIT_30; // exact, lsb = 2^-30
     double t1_lo = t1 - u_hi;                 // exact
     double z_lo = fputil::multiply_add(y, log_x.lo, z.lo);
     double t1_t2 = t1_lo + t2;
     double u_lo = t1_t2 + z_lo;
-    m = exp2_mant_eval(exp2_mid, {u_lo, u_hi}, err_r);
+    m = exp2_mant_eval(exp2_mid, {u_lo, u_hi}, err_r, c.exp_coeffs);
   }
 
   // Ziv's rounding test: hi_offset < 2045U iff k_biased stayed in the
@@ -396,8 +444,9 @@ LIBC_COLD LIBC_NOINLINE LIBC_INLINE double pow_cr_exceptional(double x,
       static_cast<unsigned>(x_u >> (FPBits::FRACTION_LEN - 7)) & 0x7fU;
   double e_x_log = (idx_x == 127U) ? (e_x + 1.0) : e_x;
 
-  DoubleDouble log_x = log_eval(e_x_log, x_norm, x_u, idx_x);
-  return exp2_pow_eval</*IS_NEG_POSSIBLE=*/true>(log_x, y, x_u, e_x_int,
+  const PowCrConsts &c = *details::load_constants_from(&POW_CR_CONSTS);
+  DoubleDouble log_x = log_eval(c, e_x_log, x_norm, x_u, idx_x);
+  return exp2_pow_eval</*IS_NEG_POSSIBLE=*/true>(c, log_x, y, x_u, e_x_int,
                                                  is_neg);
 }
 
@@ -421,8 +470,9 @@ LIBC_ALWAYS_INLINE double pow(double x, double y) {
   unsigned idx_x = shifted & 0x7fU;
   double e_x_log = static_cast<double>(static_cast<int>((shifted + 1U) >> 7) -
                                        FPBits::EXP_BIAS);
-  DoubleDouble log_x = cr::log_eval(e_x_log, x, x_u, idx_x);
-  return cr::exp2_pow_eval</*IS_NEG_POSSIBLE=*/false>(log_x, y, x_u);
+  const cr::PowCrConsts &c = *details::load_constants_from(&cr::POW_CR_CONSTS);
+  DoubleDouble log_x = cr::log_eval(c, e_x_log, x, x_u, idx_x);
+  return cr::exp2_pow_eval</*IS_NEG_POSSIBLE=*/false>(c, log_x, y, x_u);
 }
 
 } // namespace double_eval

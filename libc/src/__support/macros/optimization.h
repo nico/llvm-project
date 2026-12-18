@@ -98,6 +98,34 @@ LIBC_ALWAYS_INLINE LIBC_CONSTEXPR_DEFAULT void do_not_optimize(T &val) {
 
 #define LIBC_DO_NOT_OPTIMIZE(var) LIBC_NAMESPACE::details::do_not_optimize(var)
 
+namespace LIBC_NAMESPACE_DECL {
+namespace details {
+
+// Returns `table`, but hides which object it points to from the optimizer on
+// targets where that is profitable, so that constants read through the result
+// are loaded from memory instead of being materialized as immediates.
+//
+// On AArch64, a double constant that is not a valid fmov immediate costs up to
+// five instructions (mov + 3 * movk + fmov) or an adrp + ldr pair. Reading
+// constants from one table through a single base register costs one
+// instruction per two constants (ldp). For code with many constants and little
+// else, such as polynomial evaluations, that is a large part of all
+// instructions. This is independent of the CPU being tuned for.
+//
+// Targets that can use a constant as a memory operand of an arithmetic
+// instruction, such as x86-64, do not benefit, so the compiler keeps seeing the
+// constants there.
+template <typename T>
+LIBC_ALWAYS_INLINE const T *load_constants_from(const T *table) {
+#if defined(LIBC_TARGET_ARCH_IS_AARCH64) && !defined(LIBC_COMPILER_IS_MSVC)
+  asm("" : "+r"(table));
+#endif
+  return table;
+}
+
+} // namespace details
+} // namespace LIBC_NAMESPACE_DECL
+
 #define LIBC_LIKELY(x)                                                         \
   (__builtin_expect(LIBC_NAMESPACE::details::expects_bool_condition((x)), true))
 #define LIBC_UNLIKELY(x)                                                       \
