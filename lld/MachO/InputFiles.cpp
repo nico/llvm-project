@@ -3251,22 +3251,49 @@ static void addBatchSymbols(ArrayRef<InputFile *> batchFiles, bool sortByKey) {
   {
     TimeTraceScope timeScope("Parallel symbol insert");
     symtab->beginParallelReplay();
-    parallelFor(0, SymbolTable::numShards, [&](size_t shard) {
-      for (size_t fi = 0, nf = batchFiles.size(); fi < nf; ++fi) {
-        InputFile *f = batchFiles[fi];
-        for (uint32_t k = f->shardStart[shard], e = f->shardStart[shard + 1];
-             k < e; ++k) {
-          uint32_t ev = f->shardOrder[k];
-          symtab->setCurrentEvent(shard,
-                                  SymbolTable::makeEventKey(batch, fi, ev));
-          if (auto *obj = dyn_cast<ObjFile>(f))
-            obj->replaySymbolEvent(ev);
-          else
-            cast<DylibFile>(f)->replayExport(ev);
+    // The threads each take a group of shards and replay those shards' events
+    // file by file, all of them over the same range of files at a time, one
+    // range after the other. A shard still sees its events in file order, and
+    // one thread at a time.
+    //
+    // A new symbol comes from the arena of the thread that creates it. This
+    // way a thread creates the symbols of a file's shards next to each other,
+    // and those of the files around it right before and after, so that the
+    // passes that later go through the symbols file by file stay within a few
+    // small windows of memory. And while they replay a range, the threads all
+    // read the same files' symbol tables, not each all the files' in turn.
+    const size_t numGroups = std::min<size_t>(
+        SymbolTable::numShards, PowerOf2Ceil(parallel::getThreadCount()));
+    const size_t shardsPerGroup = SymbolTable::numShards / numGroups;
+    const size_t eventsPerRange = 1 << 16;
+    for (size_t begin = 0, end, nf = batchFiles.size(); begin < nf;
+         begin = end) {
+      size_t numEvents = 0;
+      for (end = begin; end < nf && numEvents < eventsPerRange; ++end)
+        numEvents += batchFiles[end]->shardOrder.size();
+      parallelFor(0, numGroups, [&](size_t group) {
+        size_t firstShard = group * shardsPerGroup;
+        size_t endShard = firstShard + shardsPerGroup;
+        for (size_t fi = begin; fi < end; ++fi) {
+          InputFile *f = batchFiles[fi];
+          for (size_t shard = firstShard; shard < endShard; ++shard) {
+            for (uint32_t k = f->shardStart[shard],
+                          e = f->shardStart[shard + 1];
+                 k < e; ++k) {
+              uint32_t ev = f->shardOrder[k];
+              symtab->setCurrentEvent(shard,
+                                      SymbolTable::makeEventKey(batch, fi, ev));
+              if (auto *obj = dyn_cast<ObjFile>(f))
+                obj->replaySymbolEvent(ev);
+              else
+                cast<DylibFile>(f)->replayExport(ev);
+            }
+          }
         }
-      }
-      symtab->setCurrentEvent(shard, 0);
-    });
+        for (size_t shard = firstShard; shard < endShard; ++shard)
+          symtab->setCurrentEvent(shard, 0);
+      });
+    }
     symtab->finishParallelReplay();
   }
   {
