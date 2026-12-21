@@ -1981,19 +1981,24 @@ void PDBLinker::addFixupSubstream() {
   llvm::TimeTraceScope timeScope("PDB fixup substream");
   using pdb::FixupRecord;
 
-  DenseSet<uint32_t> functionEntryRVAs;
-  for (ObjFile *file : ctx.objFileInstances) {
-    for (Symbol *s : file->getSymbols()) {
+  // The RVAs of the function entries, sorted. They are collected per file in
+  // parallel; a function that several files define is in each one's list.
+  std::vector<std::vector<uint32_t>> fileEntryRVAs(ctx.objFileInstances.size());
+  parallelFor(0, ctx.objFileInstances.size(), [&](size_t i) {
+    for (Symbol *s : ctx.objFileInstances[i]->getSymbols()) {
       auto *d = dyn_cast_or_null<DefinedRegular>(s);
       if (d && d->getChunk() && d->getChunk()->live &&
           d->getCOFFSymbol().isFunctionDefinition())
-        functionEntryRVAs.insert(static_cast<uint32_t>(d->getRVA()));
+        fileEntryRVAs[i].push_back(static_cast<uint32_t>(d->getRVA()));
     }
-  }
+  });
+  std::vector<uint32_t> functionEntryRVAs;
+  for (const std::vector<uint32_t> &rvas : fileEntryRVAs)
+    functionEntryRVAs.insert(functionEntryRVAs.end(), rvas.begin(), rvas.end());
   auto addImportThunk = [&](Defined *sym) {
     auto *thunk = dyn_cast_or_null<DefinedImportThunk>(sym);
     if (thunk && ctx.getOutputSection(thunk->getChunk()))
-      functionEntryRVAs.insert(static_cast<uint32_t>(thunk->getRVA()));
+      functionEntryRVAs.push_back(static_cast<uint32_t>(thunk->getRVA()));
   };
   for (ImportFile *file : ctx.importFileInstances) {
     if (!file->live ||
@@ -2004,6 +2009,9 @@ void PDBLinker::addFixupSubstream() {
     if (file->impchkThunk)
       addImportThunk(file->impchkThunk->sym);
   }
+  parallelSort(functionEntryRVAs.begin(), functionEntryRVAs.end());
+  functionEntryRVAs.erase(llvm::unique(functionEntryRVAs),
+                          functionEntryRVAs.end());
 
   // The writer sorts .pdata in place after chunk layout. Remap each FIXUP
   // site to its entry's final RVA, preserving the offset within the entry.
@@ -2019,9 +2027,20 @@ void PDBLinker::addFixupSubstream() {
     }
     return rva;
   };
-  std::vector<FixupRecord> records;
-  for (OutputSection *os : ctx.outputSections) {
-    for (Chunk *c : os->chunks) {
+  // Collect the records of runs of chunks in parallel.
+  struct Run {
+    ArrayRef<Chunk *> chunks;
+    std::vector<FixupRecord> records;
+  };
+  const size_t runSize = 256;
+  std::vector<Run> runs;
+  for (OutputSection *os : ctx.outputSections)
+    for (size_t i = 0, e = os->chunks.size(); i < e; i += runSize)
+      runs.push_back(
+          {ArrayRef(os->chunks).slice(i, std::min(runSize, e - i)), {}});
+  parallelFor(0, runs.size(), [&](size_t i) {
+    std::vector<FixupRecord> &records = runs[i].records;
+    for (Chunk *c : runs[i].chunks) {
       if (auto *synthetic = dyn_cast<NonSectionChunk>(c)) {
         size_t first = records.size();
         synthetic->getFixups(ctx, records);
@@ -2052,8 +2071,9 @@ void PDBLinker::addFixupSubstream() {
         uint32_t targetRVA = static_cast<uint32_t>(d->getRVA());
         uint16_t flags = 0;
         if (targetOS->header.Characteristics & COFF::IMAGE_SCN_CNT_CODE)
-          flags = functionEntryRVAs.contains(targetRVA) ? FixupRecord::Function
-                                                        : FixupRecord::Code;
+          flags = llvm::binary_search(functionEntryRVAs, targetRVA)
+                      ? FixupRecord::Function
+                      : FixupRecord::Code;
         else if (targetOS->name == ".tls")
           flags = FixupRecord::TLS;
         if (isGuest)
@@ -2064,20 +2084,32 @@ void PDBLinker::addFixupSubstream() {
                            targetRVA});
       }
     }
-  }
-
-  // Remapping .pdata sites can change the order in which they were collected.
-  llvm::stable_sort(records, [](const FixupRecord &a, const FixupRecord &b) {
-    return a.Rva < b.Rva;
   });
 
-  ArrayRef<uint8_t> data;
-  if (!records.empty()) {
-    // DbiStreamBuilder retains the buffer until commit().
-    auto storage = ArrayRef(records).copy(bAlloc());
-    data = ArrayRef(reinterpret_cast<const uint8_t *>(storage.data()),
-                    storage.size() * sizeof(FixupRecord));
-  }
+  // Sort the records by site: remapping .pdata sites can change the order in
+  // which they were collected. The records of one site keep that order, so
+  // the key is the site and then the position in the runs.
+  std::vector<size_t> runStarts(runs.size() + 1);
+  for (size_t i = 0, e = runs.size(); i < e; ++i)
+    runStarts[i + 1] = runStarts[i] + runs[i].records.size();
+  size_t numRecords = runStarts.back();
+  std::vector<std::pair<uint64_t, const FixupRecord *>> order(numRecords);
+  parallelFor(0, runs.size(), [&](size_t i) {
+    size_t pos = runStarts[i];
+    for (const FixupRecord &r : runs[i].records) {
+      order[pos] = {uint64_t(r.Rva) << 32 | pos, &r};
+      ++pos;
+    }
+  });
+  parallelSort(order.begin(), order.end(), llvm::less_first());
+
+  // DbiStreamBuilder retains the buffer until commit().
+  FixupRecord *records = bAlloc().Allocate<FixupRecord>(numRecords);
+  parallelFor(0, numRecords, [&](size_t i) {
+    new (&records[i]) FixupRecord(*order[i].second);
+  });
+  ArrayRef<uint8_t> data(reinterpret_cast<const uint8_t *>(records),
+                         numRecords * sizeof(FixupRecord));
   ExitOnError exitOnErr;
   exitOnErr(
       builder.getDbiBuilder().addDbgStream(pdb::DbgHeaderType::Fixup, data));
