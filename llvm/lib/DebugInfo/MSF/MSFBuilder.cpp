@@ -26,6 +26,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <winioctl.h>
 #else
 #include <unistd.h>
 #endif
@@ -553,6 +554,18 @@ MSFOutputStream::create(StringRef Path, uint64_t Size, uint32_t BlockSize) {
       Path + ".tmp%%%%%%%%", sys::fs::all_read | sys::fs::all_write);
   if (!File)
     return File.takeError();
+#if defined(_WIN32)
+  // The blocks are written in no particular order. NTFS zero-fills a file up
+  // to where a write starts if nothing was written that far yet, one write
+  // at a time, so the first write near the end of the file would write
+  // almost all of it, and every other thread's write waits for that. A sparse
+  // file has no such fill. (Where the file system has no sparse files, this
+  // fails, and writing is only slower.)
+  DWORD BytesReturned = 0;
+  DeviceIoControl(reinterpret_cast<HANDLE>(_get_osfhandle(File->FD)),
+                  FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &BytesReturned,
+                  nullptr);
+#endif
   // Set the size up front: blocks that are never written stay zero, and the
   // file has its full size even if the last ones are among them.
   if (std::error_code EC = sys::fs::resize_file(File->FD, Size)) {
