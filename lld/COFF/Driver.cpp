@@ -986,12 +986,24 @@ void LinkerDriver::parseDirectives(InputFile *file, bool rootsDone) {
 
 // Find file from search paths. You can omit ".obj", this function takes
 // care of that. Note that the returned path is not guaranteed to exist.
-StringRef LinkerDriver::findFile(StringRef filename) {
+// If the file was found in a search path, `id` is set to its ID, which
+// finding it got as well.
+StringRef LinkerDriver::findFile(StringRef filename,
+                                 std::optional<sys::fs::UniqueID> *id) {
   auto getFilename = [this](StringRef filename) -> StringRef {
     if (ctx.config.vfs)
       if (auto statOrErr = ctx.config.vfs->status(filename))
         return saver().save(statOrErr->getName());
     return filename;
+  };
+
+  auto exists = [&](StringRef path) {
+    sys::fs::file_status status;
+    if (sys::fs::status(path, status) || !sys::fs::exists(status))
+      return false;
+    if (id)
+      *id = status.getUniqueID();
+    return true;
   };
 
   if (sys::path::is_absolute(filename))
@@ -1001,12 +1013,12 @@ StringRef LinkerDriver::findFile(StringRef filename) {
     SmallString<128> path = dir;
     sys::path::append(path, filename);
     path = SmallString<128>{getFilename(path.str())};
-    if (sys::fs::exists(path.str()))
+    if (exists(path.str()))
       return saver().save(path.str());
     if (!hasExt) {
       path.append(".obj");
       path = SmallString<128>{getFilename(path.str())};
-      if (sys::fs::exists(path.str()))
+      if (exists(path.str()))
         return saver().save(path.str());
     }
   }
@@ -1023,9 +1035,12 @@ static std::optional<sys::fs::UniqueID> getUniqueID(StringRef path) {
 // Resolves a file path. This never returns the same path
 // (in that case, it returns std::nullopt).
 std::optional<StringRef> LinkerDriver::findFileIfNew(StringRef filename) {
-  StringRef path = findFile(filename);
+  std::optional<sys::fs::UniqueID> id;
+  StringRef path = findFile(filename, &id);
+  if (!id)
+    id = getUniqueID(path);
 
-  if (std::optional<sys::fs::UniqueID> id = getUniqueID(path)) {
+  if (id) {
     bool seen = !visitedFiles.insert(*id).second;
     if (seen)
       return std::nullopt;

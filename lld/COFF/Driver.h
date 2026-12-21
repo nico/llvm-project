@@ -115,7 +115,8 @@ private:
   // Searches a file from search paths.
   std::optional<StringRef> findFileIfNew(StringRef filename);
   std::optional<StringRef> findLibIfNew(StringRef filename);
-  StringRef findFile(StringRef filename);
+  StringRef findFile(StringRef filename,
+                     std::optional<llvm::sys::fs::UniqueID> *id = nullptr);
   StringRef findLib(StringRef filename);
   StringRef findLibMinGW(StringRef filename);
 
