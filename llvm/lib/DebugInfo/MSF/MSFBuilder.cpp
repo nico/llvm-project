@@ -26,7 +26,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
-#include <winioctl.h>
 #else
 #include <unistd.h>
 #endif
@@ -477,28 +476,18 @@ Expected<std::unique_ptr<MSFOutputStream>> MSFBuilder::commit(StringRef Path,
 
 // Positional reads and writes, safe to call from several threads for
 // different offsets of one file (unlike raw_fd_ostream::pwrite, which
-// seeks). Both do all of `Len` bytes, or fail.
-#if defined(_WIN32)
-static std::error_code transferAt(int FD, void *Buf, size_t Len,
-                                  uint64_t Offset, bool Write) {
-  HANDLE H = reinterpret_cast<HANDLE>(_get_osfhandle(FD));
-  while (Len) {
-    OVERLAPPED O = {};
-    O.Offset = static_cast<DWORD>(Offset);
-    O.OffsetHigh = static_cast<DWORD>(Offset >> 32);
-    DWORD Chunk = static_cast<DWORD>(std::min<size_t>(Len, 1u << 30));
-    DWORD Done = 0;
-    BOOL Ok = Write ? WriteFile(H, Buf, Chunk, &Done, &O)
-                    : ReadFile(H, Buf, Chunk, &Done, &O);
-    if (!Ok || Done == 0)
-      return std::error_code(GetLastError(), std::system_category());
-    Buf = static_cast<char *>(Buf) + Done;
-    Len -= Done;
-    Offset += Done;
-  }
-  return std::error_code();
-}
-#else
+// seeks). Both do all of the bytes, or fail.
+//
+// On Windows they copy to and from a mapping of the file instead of calling
+// WriteFile() and ReadFile(), like FileOutputBuffer. Windows makes
+// WriteFile() wait once the file data that is not on disk yet reaches a
+// limit, a few GB that shrink when memory is in demand. A big PDB written
+// shortly after another big file -- by the link before this one, say -- gets
+// there, and what is left of it is then written at the speed of the disk.
+// Pages written through a mapping do not count towards that limit. (And
+// WriteFile() beyond what was written so far zero-fills the file up to
+// there, one write at a time, unless the file is sparse.)
+#if !defined(_WIN32)
 static std::error_code transferAt(int FD, void *Buf, size_t Len,
                                   uint64_t Offset, bool Write) {
   while (Len) {
@@ -519,15 +508,62 @@ static std::error_code transferAt(int FD, void *Buf, size_t Len,
 }
 #endif
 
-static std::error_code writeAt(int FD, ArrayRef<uint8_t> Data,
-                               uint64_t Offset) {
-  return transferAt(FD, const_cast<uint8_t *>(Data.data()), Data.size(),
+std::error_code MSFOutputStream::write(ArrayRef<uint8_t> Data,
+                                       uint64_t Offset) {
+#if defined(_WIN32)
+  memcpy(Mapped.load(std::memory_order_acquire) + Offset, Data.data(),
+         Data.size());
+  return std::error_code();
+#else
+  return transferAt(File.FD, const_cast<uint8_t *>(Data.data()), Data.size(),
                     Offset, /*Write=*/true);
+#endif
 }
 
-static std::error_code readAt(int FD, MutableArrayRef<uint8_t> Data,
-                              uint64_t Offset) {
-  return transferAt(FD, Data.data(), Data.size(), Offset, /*Write=*/false);
+std::error_code MSFOutputStream::read(MutableArrayRef<uint8_t> Data,
+                                      uint64_t Offset) {
+#if defined(_WIN32)
+  memcpy(Data.data(), Mapped.load(std::memory_order_acquire) + Offset,
+         Data.size());
+  return std::error_code();
+#else
+  return transferAt(File.FD, Data.data(), Data.size(), Offset,
+                    /*Write=*/false);
+#endif
+}
+
+// Windows: maps the file up to NewSize, which extends it to that size. The
+// view starts at the start of the file like the ones before it, which stay
+// until unmapFile(): a thread may be writing through one.
+Error MSFOutputStream::mapFile(uint64_t NewSize) {
+#if defined(_WIN32)
+  if (NewSize <= MappedSize)
+    return Error::success();
+  HANDLE Section = CreateFileMappingW(
+      reinterpret_cast<HANDLE>(_get_osfhandle(File.FD)), nullptr,
+      PAGE_READWRITE, Hi_32(NewSize), Lo_32(NewSize), nullptr);
+  void *View = Section
+                   ? MapViewOfFile(Section, FILE_MAP_WRITE, 0, 0, NewSize)
+                   : nullptr;
+  std::error_code EC(GetLastError(), std::system_category());
+  if (Section)
+    CloseHandle(Section);
+  if (!View)
+    return errorCodeToError(EC);
+  Views.push_back(View);
+  MappedSize = NewSize;
+  Mapped.store(static_cast<uint8_t *>(View), std::memory_order_release);
+#endif
+  return Error::success();
+}
+
+void MSFOutputStream::unmapFile() {
+#if defined(_WIN32)
+  Mapped = nullptr;
+  for (void *View : Views)
+    UnmapViewOfFile(View);
+  Views.clear();
+#endif
 }
 
 struct MSFOutputStream::WriteBuffer {
@@ -554,18 +590,6 @@ MSFOutputStream::create(StringRef Path, uint64_t Size, uint32_t BlockSize) {
       Path + ".tmp%%%%%%%%", sys::fs::all_read | sys::fs::all_write);
   if (!File)
     return File.takeError();
-#if defined(_WIN32)
-  // The blocks are written in no particular order. NTFS zero-fills a file up
-  // to where a write starts if nothing was written that far yet, one write
-  // at a time, so the first write near the end of the file would write
-  // almost all of it, and every other thread's write waits for that. A sparse
-  // file has no such fill. (Where the file system has no sparse files, this
-  // fails, and writing is only slower.)
-  DWORD BytesReturned = 0;
-  DeviceIoControl(reinterpret_cast<HANDLE>(_get_osfhandle(File->FD)),
-                  FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &BytesReturned,
-                  nullptr);
-#endif
   // Set the size up front: blocks that are never written stay zero, and the
   // file has its full size even if the last ones are among them.
   if (std::error_code EC = sys::fs::resize_file(File->FD, Size)) {
@@ -573,20 +597,21 @@ MSFOutputStream::create(StringRef Path, uint64_t Size, uint32_t BlockSize) {
     return errorCodeToError(EC);
   }
   std::unique_ptr<MSFOutputStream> Stream(
-      new MSFOutputStream(std::move(*File), Path.str(), Size, BlockSize));
+      new MSFOutputStream(std::move(*File), Path.str(), BlockSize));
+  if (Error E = Stream->setSize(Size))
+    return std::move(E);
   Stream->startWriteback();
   return Stream;
 }
 
 MSFOutputStream::MSFOutputStream(sys::fs::TempFile File, std::string Path,
-                                 uint64_t Size, uint32_t BlockSize)
+                                 uint32_t BlockSize)
     : File(std::move(File)), Path(std::move(Path)), Size(0),
-      BlockSize(BlockSize), Id(NextStreamId++) {
-  cantFail(setSize(Size));
-}
+      BlockSize(BlockSize), Id(NextStreamId++) {}
 
 MSFOutputStream::~MSFOutputStream() {
   stopWriteback();
+  unmapFile();
   // Not committed: nothing of the temporary file is wanted.
   if (File.FD != -1)
     consumeError(File.discard());
@@ -644,7 +669,7 @@ Error MSFOutputStream::flush(WriteBuffer &B, bool Final) {
   if (Len == 0)
     return Error::success();
   ArrayRef<uint8_t> Data(B.Data.data(), Len);
-  std::error_code EC = writeAt(File.FD, Data, B.Offset);
+  std::error_code EC = write(Data, B.Offset);
   if (!EC)
     hashBlocks(B.Offset, Data);
   B.Data.erase(B.Data.begin(), B.Data.begin() + Len);
@@ -719,7 +744,7 @@ Error MSFOutputStream::readBytes(uint64_t Offset, uint64_t Len,
     return E;
   static thread_local std::vector<uint8_t> Scratch;
   Scratch.resize(Len);
-  if (std::error_code EC = readAt(File.FD, Scratch, Offset))
+  if (std::error_code EC = read(Scratch, Offset))
     return errorCodeToError(EC);
   Buffer = Scratch;
   return Error::success();
@@ -738,6 +763,8 @@ Error MSFOutputStream::setSize(uint64_t NewSize) {
   // Positional writes extend the file as needed; commit() sizes it exactly
   // (blocks never written are zero then too).
   std::unique_lock<std::shared_mutex> Lock(HashMu);
+  if (Error E = mapFile(NewSize))
+    return E;
   size_t OldNumBlocks = BlockHashes.size();
   size_t NumBlocks = (NewSize + BlockSize - 1) / BlockSize;
   BlockHashes.resize(NumBlocks);
@@ -799,7 +826,7 @@ Expected<uint64_t> MSFOutputStream::hashContents() {
   std::mutex ECMu;
   parallelForEach(Deferred, [&](uint64_t Block) {
     std::vector<uint8_t> Whole(BlockSize);
-    if (std::error_code EC = readAt(File.FD, Whole, Block * BlockSize)) {
+    if (std::error_code EC = read(Whole, Block * BlockSize)) {
       std::lock_guard<std::mutex> Lock(ECMu);
       if (!FirstEC)
         FirstEC = EC;
@@ -823,6 +850,7 @@ Error MSFOutputStream::commit() {
   if (Error E = flushAll())
     return E;
   stopWriteback();
+  unmapFile();
   // The writes have sized the file, unless the last block was never
   // written (the stream directory is written last and takes the last
   // blocks, so this is rare): then size it. (Doing that up front would

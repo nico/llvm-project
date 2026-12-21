@@ -35,7 +35,8 @@ namespace msf {
 /// renamed to it on commit(). Writes go through a buffer per thread that
 /// coalesces consecutive writes and is flushed with positional writes, so
 /// several threads can write different streams at once, nothing is mapped,
-/// and the memory in use stays at the buffers.
+/// and the memory in use stays at the buffers. (Except on Windows, where the
+/// buffers are flushed into a mapping of the file: see write().)
 class MSFOutputStream : public WritableBinaryStream {
 public:
   LLVM_ABI static Expected<std::unique_ptr<MSFOutputStream>>
@@ -65,8 +66,12 @@ public:
   struct WriteBuffer;
 
 private:
-  MSFOutputStream(sys::fs::TempFile File, std::string Path, uint64_t Size,
+  MSFOutputStream(sys::fs::TempFile File, std::string Path,
                   uint32_t BlockSize);
+  std::error_code write(ArrayRef<uint8_t> Data, uint64_t Offset);
+  std::error_code read(MutableArrayRef<uint8_t> Data, uint64_t Offset);
+  Error mapFile(uint64_t NewSize);
+  void unmapFile();
   WriteBuffer &threadBuffer();
   Error flush(WriteBuffer &B, bool Final);
   Error flushAll();
@@ -78,6 +83,10 @@ private:
   sys::fs::TempFile File;
   std::string Path;
   std::atomic<uint64_t> Size;
+  // Windows: see mapFile(). `Mapped` is the newest view.
+  std::vector<void *> Views;
+  [[maybe_unused]] uint64_t MappedSize = 0;
+  std::atomic<uint8_t *> Mapped{nullptr};
   uint32_t BlockSize;
   uint64_t Id;
   std::mutex Mu;
