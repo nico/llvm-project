@@ -40,11 +40,15 @@
 /// math functions to skip setting errnos and floating-point exceptions
 /// explicitly.  We also put them in a separate namespace so that the symbols
 /// do not clash with other libc math builds just in case.
+// ftlc can't compile LLVM libc's aarch64 support code (inline assembly with
+// floating-point registers); exp() below doesn't fold there.
+#ifndef __FTLC__
 #define LIBC_NAMESPACE __llvm_libc_apfloat
 #define LIBC_MATH (LIBC_MATH_NO_ERRNO | LIBC_MATH_NO_EXCEPT)
 
 #include "shared/math.h"
 #include "shared/math_check_exceptions.h"
+#endif
 
 #define APFLOAT_DISPATCH_ON_SEMANTICS(METHOD_CALL)                             \
   do {                                                                         \
@@ -6472,6 +6476,12 @@ APFloat::Storage &APFloat::Storage::operator=(APFloat::Storage &&RHS) {
   return *this;
 }
 
+#ifdef __FTLC__
+std::optional<APFloat> exp(const APFloat &x, RoundingMode rounding_mode,
+                           APFloat::opStatus *status) {
+  return std::nullopt;
+}
+#else
 namespace {
 
 APFloat::opStatus getOpStatusFromLibc(int libc_exceptions) {
@@ -6534,6 +6544,7 @@ std::optional<APFloat> exp(const APFloat &x, RoundingMode rounding_mode,
   }
   return std::nullopt;
 }
+#endif // __FTLC__
 
 } // namespace llvm
 
