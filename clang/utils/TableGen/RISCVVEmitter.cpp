@@ -389,7 +389,7 @@ unsigned SemaSignatureTable::getIndex(ArrayRef<PrototypeDescriptor> Signature) {
   if (Signature.size() <= SignatureTable.size()) {
     size_t Bound = SignatureTable.size() - Signature.size() + 1;
     for (size_t Index = 0; Index < Bound; ++Index) {
-      if (equal(Signature.begin(), Signature.end(),
+      if (std::equal(Signature.begin(), Signature.end(),
                 SignatureTable.begin() + Index))
         return Index;
     }
