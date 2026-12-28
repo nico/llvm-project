@@ -251,7 +251,6 @@ write_cmake_config("config") {
       "HAVE_PREAD=1",
       "HAVE_PTHREAD_H=1",
       "HAVE_PTHREAD_RWLOCK_INIT=1",
-      "HAVE_SBRK=1",
       "HAVE_SETENV=1",
       "HAVE_SIGALTSTACK=1",
       "HAVE_STRERROR_R=1",
@@ -264,6 +263,15 @@ write_cmake_config("config") {
       "stricmp=",
       "strdup=",
     ]
+  }
+
+  if (current_os != "win") {
+    if (is_ftlc) {
+      # ftlc's C library has no brk/sbrk on macOS.
+      values += [ "HAVE_SBRK=" ]
+    } else {
+      values += [ "HAVE_SBRK=1" ]
+    }
   }
 
   if (current_os == "mac") {

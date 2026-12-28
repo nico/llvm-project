@@ -1,3 +1,5 @@
+import("//llvm/utils/gn/build/toolchain/compiler.gni")
+
 static_library("Support") {
   output_name = "LLVMSupport"
   deps = [
@@ -34,6 +36,10 @@ static_library("Support") {
     "//third-party/siphash/include",
     "//libc",
   ]
+  if (is_ftlc) {
+    # ftlc has no <arm_neon.h>.
+    defines = [ "LLVM_XXH_USE_NEON=0" ]
+  }
   sources = [
     "AArch64AttributeParser.cpp",
     "AArch64BuildAttributes.cpp",
