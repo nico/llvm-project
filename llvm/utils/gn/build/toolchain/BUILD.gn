@@ -18,6 +18,11 @@ template("unix_toolchain") {
       cxx = rebase_path(clang_base_path, root_build_dir) + "/bin/clang++"
     }
 
+    if (ftlc_path != "") {
+      cc = rebase_path(ftlc_path, root_build_dir)
+      cxx = cc
+    }
+
     ld = cxx  # Don't use compiler wrapper for linking.
     if (compiler_wrapper != "") {
       cc = "$compiler_wrapper $cc"
@@ -57,7 +62,11 @@ template("unix_toolchain") {
     }
 
     tool("alink") {
-      if (current_os == "ios" || current_os == "mac") {
+      if (ftlc_path != "") {
+        # ftlc's .o files hold source text, and ftlc only reads archives
+        # without a symbol table.
+        command = "rm -f {{output}} && ar rcS {{arflags}} {{output}} {{inputs}}"
+      } else if (current_os == "ios" || current_os == "mac") {
         command = "libtool -D -static -no_warning_for_no_symbols {{arflags}} -o {{output}} {{inputs}}"
       } else {
         # Remove the output file first so that ar doesn't try to modify the
@@ -171,6 +180,7 @@ template("stage2_unix_toolchain") {
       forward_variables_from(invoker.toolchain_args, "*")
 
       clang_base_path = root_build_dir
+      ftlc_path = ""
       llvm_enable_zstd = false
     }
 

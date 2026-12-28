@@ -7,6 +7,10 @@ declare_args() {
   # Example value: getenv("HOME") + "/src/llvm-build/Release+Asserts"
   clang_base_path = ""
 
+  # Set this to the path of an ftlc binary (https://github.com/rysana-os/ftlc)
+  # to use it as host compiler and linker. Experimental.
+  ftlc_path = ""
+
   # Set this to the path to Android NDK r21. If set, cross compilation targeting
   # Android will be enabled.
   android_ndk_path = ""
@@ -19,11 +23,15 @@ declare_args() {
 declare_args() {
   # Set if the host compiler is clang.  On by default on Mac or if
   # clang_base_path is set.
-  is_clang = host_os == "mac" || clang_base_path != ""
+  is_clang = ftlc_path == "" && (host_os == "mac" || clang_base_path != "")
 
   # Set this to true to link with LLD instead of the default linker.
   use_lld = clang_base_path != ""
 }
+
+is_ftlc = ftlc_path != ""
+assert(!is_ftlc || (!is_clang && !use_lld && clang_base_path == ""),
+       "ftlc_path can't be combined with clang_base_path, is_clang, use_lld")
 
 assert(
     !(host_os == "win" && win_sysroot != ""),

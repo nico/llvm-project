@@ -71,7 +71,7 @@ config("compiler_defaults") {
     cflags += [ "-miphoneos-version-min=8.0" ]
     ldflags += [ "-miphoneos-version-min=8.0" ]
   }
-  if (current_os == "mac") {
+  if (current_os == "mac" && !is_ftlc) {
     asmflags += [ "-mmacos-version-min=$mac_deployment_target" ]
     cflags += [ "-mmacos-version-min=$mac_deployment_target" ]
     ldflags += [ "-mmacos-version-min=$mac_deployment_target" ]
@@ -132,7 +132,9 @@ config("compiler_defaults") {
     if (is_optimized) {
       cflags += [ "-O3" ]
     }
-    cflags += [ "-fdiagnostics-color" ]
+    if (!is_ftlc) {
+      cflags += [ "-fdiagnostics-color" ]
+    }
     if (use_lld) {
       ldflags += [ "-Wl,--color-diagnostics" ]
     }
@@ -224,14 +226,18 @@ config("compiler_defaults") {
   } else {
     if (current_os == "win") {
       cflags += [ "/W4" ]
-    } else {
+    } else if (!is_ftlc) {
       cflags += [
         "-Wall",
         "-Wextra",
       ]
     }
     cflags += [ "-Wno-unused-parameter" ]
-    if (is_clang) {
+    if (is_ftlc) {
+      # ftlc has its own set of on-by-default warnings and lints; LLVM isn't
+      # clean under them.
+      cflags += [ "-w" ]
+    } else if (is_clang) {
       cflags += [
         "-Wdelete-non-virtual-dtor",
         "-Wstring-conversion",
@@ -464,7 +470,7 @@ config("thin_archive") {
 
 # Executables that load plugins or need symbols must remove this config.
 config("no_exported_symbols") {
-  if (current_os == "mac") {
+  if (current_os == "mac" && !is_ftlc) {
     ldflags = [ "-Wl,-no_exported_symbols" ]
   }
 }

@@ -42,7 +42,7 @@ if (current_os == "android") {
       "x86_64",
     ]
   }
-  if (current_os == "mac") {
+  if (current_os == "mac" && !is_ftlc) {
     target_flags += [
       "-isysroot",
       rebase_path(mac_sdk_path, root_build_dir),

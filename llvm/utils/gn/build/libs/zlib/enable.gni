@@ -5,7 +5,10 @@ declare_args() {
   }
 }
 
+import("//llvm/utils/gn/build/toolchain/compiler.gni")
+
 declare_args() {
   # Whether to include code that links against zlib.
-  llvm_enable_zlib = host_os != "win" || zlib_path != ""
+  # (ftlc can't link prebuilt libraries.)
+  llvm_enable_zlib = (host_os != "win" || zlib_path != "") && !is_ftlc
 }
