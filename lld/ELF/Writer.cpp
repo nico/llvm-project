@@ -236,15 +236,13 @@ void elf::addReservedSymbols(Ctx &ctx) {
   ctx.sym.edata2 = add("_edata", -1);
 }
 
-static void demoteDefined(Defined &sym, DenseMap<InputSection *, size_t> &map) {
-  if (map.empty())
-    for (auto [i, sec] : llvm::enumerate(sym.file->getSections()))
-      map.try_emplace(sec, i);
+static void demoteDefined(Defined &sym) {
   // Change WEAK to GLOBAL so that if a scanned relocation references sym,
   // maybeReportUndefined will report an error.
   uint8_t binding = sym.isWeak() ? uint8_t(STB_GLOBAL) : sym.binding;
+  uint32_t secIdx = sym.section->file == sym.file ? sym.section->shndx : 0;
   Undefined(sym.file, sym.getName(), binding, sym.stOther, sym.type,
-            /*discardedSecIdx=*/map.lookup(sym.section))
+            /*discardedSecIdx=*/secIdx)
       .overwrite(sym);
   // Eliminate from the symbol table, otherwise we would leave an undefined
   // symbol if the symbol is unreferenced in the absence of GC.
@@ -263,13 +261,12 @@ static void demoteSymbolsAndComputeIsPreemptible(Ctx &ctx) {
   ArrayRef<Symbol *> syms = ctx.symtab->getSymbols();
   constexpr size_t chunkSize = 4096;
   parallelFor(0, (syms.size() + chunkSize - 1) / chunkSize, [&](size_t c) {
-    DenseMap<InputFile *, DenseMap<InputSection *, size_t>> sectionIndexMap;
     size_t begin = c * chunkSize;
     for (Symbol *sym :
          syms.slice(begin, std::min(chunkSize, syms.size() - begin))) {
       if (auto *d = dyn_cast<Defined>(sym)) {
         if (d->section && !d->section->isLive())
-          demoteDefined(*d, sectionIndexMap[d->file]);
+          demoteDefined(*d);
       } else {
         auto *s = dyn_cast<SharedSymbol>(sym);
         if (sym->isLazy() || (s && !cast<SharedFile>(s->file)->isNeeded)) {
@@ -455,7 +452,6 @@ static void demoteAndCopyLocalSymbols(Ctx &ctx) {
   auto symsVec =
       std::make_unique<SmallVector<Symbol *, 0>[]>(ctx.objectFiles.size());
   parallelForFineGrained(ctx.objectFiles.size(), [&](size_t i) {
-    DenseMap<InputSection *, size_t> sectionIndexMap;
     for (Symbol *b : ctx.objectFiles[i]->getLocalSymbols()) {
       assert(b->isLocal() && "should have been caught in initializeSymbols()");
       auto *dr = dyn_cast<Defined>(b);
@@ -463,7 +459,7 @@ static void demoteAndCopyLocalSymbols(Ctx &ctx) {
         continue;
 
       if (dr->section && !dr->section->isLive())
-        demoteDefined(*dr, sectionIndexMap);
+        demoteDefined(*dr);
       else if (ctx.in.symTab && includeInSymtab(ctx, *b) &&
                shouldKeepInSymtab(ctx, *dr))
         symsVec[i].push_back(b);
