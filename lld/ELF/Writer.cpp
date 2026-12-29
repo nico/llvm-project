@@ -36,6 +36,7 @@
 #include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/xxhash.h"
 #include <climits>
+#include <thread>
 
 #define DEBUG_TYPE "lld"
 
@@ -372,9 +373,19 @@ void Writer::run() {
           reinterpret_cast<const char *>(buffer->getBufferStart()),
           buffer->getBufferSize());
     } else if (!ctx.e.disableOutput) {
+      // Nothing reads the input files from here on. Unmapping them takes the
+      // kernel a while, and longer still if it is left to do that when the
+      // process exits, so if the output is written with write(), which also
+      // takes a while, unmap them on another thread meanwhile.
+      std::thread unmapInputs;
+      if (ctx.e.exitEarly && ctx.arg.threadCount > 1 &&
+          !ctx.arg.mmapOutputFile && ctx.arg.cmseOutputLib.empty())
+        unmapInputs = std::thread([&] { ctx.memoryBuffers.clear(); });
       if (auto e = buffer->commit())
         Err(ctx) << "failed to write output '" << buffer->getPath()
                  << "': " << std::move(e);
+      if (unmapInputs.joinable())
+        unmapInputs.join();
     }
 
     if (!ctx.arg.cmseOutputLib.empty())
