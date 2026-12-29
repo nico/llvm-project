@@ -18,6 +18,7 @@
 #include "lld/Common/Strings.h"
 #include "llvm/Demangle/Demangle.h"
 #include "llvm/Support/Compiler.h"
+#include "llvm/Support/Parallel.h"
 #include <cstring>
 
 using namespace llvm;
@@ -386,16 +387,11 @@ bool elf::computeIsPreemptible(Ctx &ctx, const Symbol &sym) {
 }
 
 void elf::parseVersionAndComputeIsPreemptible(Ctx &ctx) {
-  // Symbol themselves might know their versions because symbols
-  // can contain versions in the form of <name>@<version>.
-  // Let them parse and update their names to exclude version suffix.
-  // In addition, compute isExported and isPreemptible.
-  for (Symbol *sym : ctx.symtab->getSymbols()) {
-    if (sym->hasVersionSuffix)
-      sym->parseSymbolVersion(ctx);
+  // Compute isExported and isPreemptible.
+  auto compute = [&](Symbol *sym) {
     if (sym->computeBinding(ctx) == STB_LOCAL) {
       sym->isExported = false;
-      continue;
+      return;
     }
     if (!sym->isDefined() && !sym->isCommon()) {
       sym->isPreemptible = computeIsPreemptible(ctx, *sym);
@@ -403,6 +399,30 @@ void elf::parseVersionAndComputeIsPreemptible(Ctx &ctx) {
                (sym->isUsedInRegularObj || !sym->ltoCanOmit)) {
       sym->isExported = true;
       sym->isPreemptible = computeIsPreemptible(ctx, *sym);
+    }
+  };
+
+  // Symbol themselves might know their versions because symbols
+  // can contain versions in the form of <name>@<version>.
+  // Let them parse and update their names to exclude version suffix.
+  // That can report an error, so these few symbols are handled in order after
+  // the parallel loop.
+  ArrayRef<Symbol *> syms = ctx.symtab->getSymbols();
+  constexpr size_t chunkSize = 4096;
+  size_t numChunks = divideCeil(syms.size(), chunkSize);
+  SmallVector<SmallVector<Symbol *, 0>, 0> versioned(numChunks);
+  parallelFor(0, numChunks, [&](size_t c) {
+    for (Symbol *sym : syms.slice(c * chunkSize).take_front(chunkSize)) {
+      if (LLVM_UNLIKELY(sym->hasVersionSuffix))
+        versioned[c].push_back(sym);
+      else
+        compute(sym);
+    }
+  });
+  for (ArrayRef<Symbol *> chunk : versioned) {
+    for (Symbol *sym : chunk) {
+      sym->parseSymbolVersion(ctx);
+      compute(sym);
     }
   }
 }
