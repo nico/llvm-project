@@ -72,6 +72,7 @@
 #include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/xxhash.h"
 #include <algorithm>
+#include <atomic>
 
 using namespace llvm;
 using namespace llvm::ELF;
@@ -181,6 +182,14 @@ static bool isEligible(InputSection *s) {
 // must not be a constant.
 static uint64_t mix(uint64_t h, uint64_t v) {
   return (h + v) * 0x9e3779b97f4a7c15;
+}
+
+// A hash of what is cheap to read: the size, the flags and the first bytes of
+// a section. Identical sections agree on it.
+static uint64_t hashSample(const InputSection &s) {
+  ArrayRef<uint8_t> data = s.content();
+  uint64_t h = data.data() ? xxh3_64bits(data.take_front(128)) : 0;
+  return mix(mix(h, data.size()), s.flags);
 }
 
 // Different symbols compare equal only if both values are final: not a linker
@@ -403,9 +412,14 @@ void ICF::run() {
   ctx.in.ehFrame->iterateFDEWithLSDA(
       [](InputSection &s) { s.keepUnique = true; });
 
-  // Assign a temporary class ID (eqClassBase) to eligible sections and assign
-  // unique IDs to ineligible sections. Use eqClassBase as the base for class
-  // IDs. Each ineligible section belongs to an equivalence class of its own.
+  // The candidates are the eligible sections that share a sample hash with
+  // another one. Assign a temporary class ID (eqClassBase) to them and unique
+  // IDs to all other sections: each belongs to an equivalence class of its own.
+  // Use eqClassBase as the base for class IDs.
+  //
+  // The table has two bits per slot: bit 0 if a section has a sample hash in
+  // the slot, bit 1 if two do. Sections with different hashes in one slot
+  // become candidates as well, which is harmless.
   ArrayRef<InputSection *> inputs = ctx.inputSections;
   size_t numInputChunks = divideCeil(inputs.size(), chunkSize);
   auto chunkRange = [&](size_t c, size_t total) {
@@ -413,26 +427,48 @@ void ICF::run() {
     return std::make_pair(begin, std::min(begin + chunkSize, total));
   };
   eqClassBase = inputs.size() + 1;
+  const size_t numSlots = 4 * llvm::bit_ceil(inputs.size() | 1024);
+  auto slots = std::make_unique<std::atomic<uint8_t>[]>(numSlots / 4);
+  const auto relaxed = std::memory_order_relaxed;
+  parallelFor(0, numInputChunks, [&](size_t c) {
+    auto [begin, end] = chunkRange(c, inputs.size());
+    for (size_t i = begin; i != end; ++i) {
+      InputSection *s = inputs[i];
+      if (!s->isDirectToOS())
+        continue;
+      if (!isEligible(s)) {
+        s->eqClass[0] = s->eqClass[1] = i + 1;
+        continue;
+      }
+      uint64_t h = hashSample(*s);
+      uint32_t slot = (h ^ h >> 32) & (numSlots - 1), shift = slot % 4 * 2;
+      std::atomic<uint8_t> &bits = slots[slot / 4];
+      if (!(bits.load(relaxed) >> shift & 2) &&
+          (bits.fetch_or(1 << shift, relaxed) >> shift & 1))
+        bits.fetch_or(2 << shift, relaxed);
+      s->eqClass[0] = eqClassBase;
+      s->eqClass[1] = slot;
+    }
+  });
   SmallVector<uint32_t, 0> firstIdx(numInputChunks);
   parallelFor(0, numInputChunks, [&](size_t c) {
     auto [begin, end] = chunkRange(c, inputs.size());
     uint32_t n = 0;
     for (size_t i = begin; i != end; ++i) {
       InputSection *s = inputs[i];
-      if (!s->isDirectToOS())
+      if (!s->isDirectToOS() || s->eqClass[0] != eqClassBase)
         continue;
-      if (isEligible(s)) {
-        s->eqClass[0] = eqClassBase;
+      uint32_t slot = s->eqClass[1];
+      if (slots[slot / 4].load(relaxed) >> slot % 4 * 2 & 2)
         ++n;
-      } else {
+      else
         s->eqClass[0] = s->eqClass[1] = i + 1;
-      }
     }
     // Temporarily store the number of sections per chunk.
     firstIdx[c] = n;
   });
 
-  // Compute the total number of eligible sections and each chunk's left index.
+  // Compute the total number of candidates and each chunk's left index.
   size_t numSections = 0;
   for (size_t c = 0; c != numInputChunks; ++c) {
     auto n = std::exchange(firstIdx[c], numSections);
