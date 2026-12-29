@@ -1,3 +1,6 @@
+import("//llvm/utils/gn/build/toolchain/compiler.gni")
+
 declare_args() {
-  llvm_enable_libxar = host_os == "mac"
+  # (ftlc can't link prebuilt libraries.)
+  llvm_enable_libxar = host_os == "mac" && !is_ftlc
 }
