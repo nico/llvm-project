@@ -30,7 +30,10 @@
 
 #if defined(__APPLE__)
 #include <sys/mman.h>
+#endif
 
+// ftlc has no CommonCrypto.
+#if defined(__APPLE__) && !defined(__FTLC__)
 #define COMMON_DIGEST_FOR_OPENSSL
 #include <CommonCrypto/CommonDigest.h>
 #else
@@ -46,7 +49,7 @@ using namespace lld::macho;
 
 // Reads `len` bytes at data and writes the 32-byte SHA256 checksum to `output`.
 static void sha256(const uint8_t *data, size_t len, uint8_t *output) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !defined(__FTLC__)
   // FIXME: Make LLVM's SHA256 faster and use it unconditionally. See PR56121
   // for some notes on this.
   CC_SHA256(data, len, output);
