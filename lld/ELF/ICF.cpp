@@ -100,7 +100,7 @@ private:
 
   void hashRelocs(const InputSection &sec, ArrayRef<Elf_Rela> rels, uint64_t &h,
                   SmallVectorImpl<uint32_t> &edges);
-  ArrayRef<Elf_Rela> getRelas(const InputSection *s) const;
+  ArrayRef<Elf_Rela> getRelas(uint32_t i) const;
 
   bool equalsConstant(uint32_t a, uint32_t b);
   bool equalsVariable(uint32_t a, uint32_t b);
@@ -120,16 +120,16 @@ private:
   SmallVector<InputSection *, 0> sections;
   uint32_t eqClassBase = 0;
 
-  // Relocations of sections whose tables are not ELF64LE RELA read in place,
-  // decoded once by run() for the many comparisons.
-  DenseMap<const InputSection *, ArrayRef<Elf_Rela>> decodedRelas;
-  SmallVector<SmallVector<Elf_Rela, 0>, 0> decodedStorage;
-
   // An edge is a relocation that refers to a candidate, recorded as the
   // target's index. Each chunk of candidates has one buffer for the edges of
   // its sections; edgeEnd[i] is where the edges of candidate i end in it.
   SmallVector<SmallVector<uint32_t, 0>, 0> chunkEdges;
   SmallVector<uint32_t, 0> edgeEnd;
+
+  // Relocations of candidates whose tables are not ELF64LE RELA read in place,
+  // decoded once by run() for the comparisons. Stored like the edges.
+  SmallVector<SmallVector<Elf_Rela, 0>, 0> chunkRelas;
+  SmallVector<uint32_t, 0> relaEnd;
 
   // The candidates, each equivalence class consecutive and in input order.
   SmallVector<uint32_t, 0> order;
@@ -308,12 +308,12 @@ void ICF::hashRelocs(const InputSection &sec, ArrayRef<Elf_Rela> rels,
   }
 }
 
-ArrayRef<Elf_Rela> ICF::getRelas(const InputSection *s) const {
-  if (!decodedRelas.empty())
-    if (auto it = decodedRelas.find(s); it != decodedRelas.end())
-      return it->second;
+ArrayRef<Elf_Rela> ICF::getRelas(uint32_t i) const {
+  size_t begin = i % chunkSize ? relaEnd[i - 1] : 0;
+  if (relaEnd[i] != begin)
+    return ArrayRef(chunkRelas[i / chunkSize]).slice(begin, relaEnd[i] - begin);
   SmallVector<Elf_Rela, 0> unused;
-  return s->relas(unused);
+  return sections[i]->relas(unused);
 }
 
 // Compare "non-moving" part of two InputSections, namely everything
@@ -330,7 +330,7 @@ bool ICF::equalsConstant(uint32_t ia, uint32_t ib) {
 
   // A REL addend is in the contents and a RELA one is not, so equal contents
   // do not mean equal addends.
-  ArrayRef<Elf_Rela> ra = getRelas(a), rb = getRelas(b);
+  ArrayRef<Elf_Rela> ra = getRelas(ia), rb = getRelas(ib);
   if (a->implicitAddends != b->implicitAddends && !ra.empty() && !rb.empty())
     return false;
   return constantEq(a, ra, b, rb);
@@ -495,30 +495,24 @@ void ICF::run() {
   SmallVector<uint64_t, 0> hashes(numSections, llvm::for_overwrite);
   edgeEnd.resize_for_overwrite(numSections);
   chunkEdges.resize(numChunks);
-  SmallVector<
-      SmallVector<std::pair<const InputSection *, SmallVector<Elf_Rela, 0>>, 0>,
-      0>
-      chunkDecoded(numChunks);
+  relaEnd.resize_for_overwrite(numSections);
+  chunkRelas.resize(numChunks);
   parallelFor(0, numChunks, [&](size_t c) {
     SmallVectorImpl<uint32_t> &edges = chunkEdges[c];
+    SmallVector<Elf_Rela, 0> storage;
     auto [begin, end] = chunkRange(c, numSections);
     for (size_t i = begin; i != end; ++i) {
       InputSection *s = sections[i];
       uint64_t h = xxh3_64bits(s->content());
-      SmallVector<Elf_Rela, 0> storage;
+      storage.clear();
       ArrayRef<Elf_Rela> rels = s->relas(storage);
       hashRelocs(*s, rels, h, edges);
-      if (!storage.empty())
-        chunkDecoded[c].emplace_back(s, std::move(storage));
+      chunkRelas[c].append(storage);
       hashes[i] = h;
       edgeEnd[i] = edges.size();
+      relaEnd[i] = chunkRelas[c].size();
     }
   });
-  for (auto &decoded : chunkDecoded)
-    for (auto &[s, rels] : decoded) {
-      decodedRelas[s] = rels;
-      decodedStorage.push_back(std::move(rels));
-    }
 
   // Propagate hashes over edges for 7 rounds. Each round saves up to one
   // segregate() pass. 7 is empirical: even Chromium then needs just two passes.
