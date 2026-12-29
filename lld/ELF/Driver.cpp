@@ -2144,8 +2144,12 @@ void LinkerDriver::loadFiles() {
   };
   SmallVector<SmallVector<ThinMemberDesc, 0>, 0> thinMembers(jobs.size());
 
-  const size_t numWorkers =
-      ctx.arg.threadCount > 1 ? parallel::getThreadCount() : 1;
+  size_t numWorkers = ctx.arg.threadCount > 1 ? parallel::getThreadCount() : 1;
+#ifdef __APPLE__
+  // Opening files does not scale past a few threads on macOS: with 16 threads,
+  // the kernel spends several times longer in open() than with 4.
+  numWorkers = std::min<size_t>(numWorkers, 4);
+#endif
   std::vector<InputSlabAllocator> slabs(numWorkers);
 
   auto runWithSlabs = [&](size_t count, bool useSlabs, auto fn) {
