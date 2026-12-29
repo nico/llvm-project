@@ -64,10 +64,14 @@ public:
 
 private:
   void enqueue(InputSection *sec, uint64_t offset, Symbol *sym,
-               LiveReason reason);
+               LiveReason reason, SmallVector<InputSection *, 0> &stack);
   void markSection(InputSection *sec, Symbol *sym, LiveReason reason,
                    SmallVector<InputSection *, 0> &stack);
-  void markSymbol(Symbol *sym, StringRef reason);
+  void markSymbol(Symbol *sym, StringRef reason,
+                  SmallVector<InputSection *, 0> &stack);
+  void markSymbol(Symbol *sym, StringRef reason) {
+    markSymbol(sym, reason, queue);
+  }
   void visit(InputSection &sec, SmallVector<InputSection *, 0> &stack);
   void markParallel();
 
@@ -75,7 +79,9 @@ private:
   void resolveReloc(InputSection &sec, const RelTy &rel, bool fromFDE,
                     SmallVector<InputSection *, 0> &stack);
 
-  void scanEhFrameSection(EhInputSection &eh);
+  void scanEhFrameSection(EhInputSection &eh,
+                          SmallVector<InputSection *, 0> &stack);
+  template <class Fn> void forEachRootChunk(size_t n, size_t chunkSize, Fn fn);
 
   Ctx &ctx;
 
@@ -97,7 +103,10 @@ private:
 static void markPiece(MergeInputSection &ms, uint64_t offset) {
   auto &word = utils::atomicRef(*(&ms.getSectionPiece(offset).inputOff + 1));
   constexpr uint32_t liveBit = sys::IsBigEndianHost ? (1U << 31) : 1U;
-  word.fetch_or(liveBit, std::memory_order_relaxed);
+  // Most pieces are referenced many times; only write to the ones that are
+  // not marked yet.
+  if (!(word.load(std::memory_order_relaxed) & liveBit))
+    word.fetch_or(liveBit, std::memory_order_relaxed);
 }
 
 template <bool TrackWhyLive>
@@ -194,14 +203,15 @@ void MarkLive<TrackWhyLive>::resolveReloc(
 // the gc pass. With that we would be able to also gc some sections holding
 // LSDAs and personality functions if we found that they were unused.
 template <bool TrackWhyLive>
-void MarkLive<TrackWhyLive>::scanEhFrameSection(EhInputSection &eh) {
+void MarkLive<TrackWhyLive>::scanEhFrameSection(
+    EhInputSection &eh, SmallVector<InputSection *, 0> &stack) {
   if (TrackWhyLive)
     whyLive.try_emplace(&eh,
                         LiveReason{std::nullopt, "exception handling frame"});
   ArrayRef<Relocation> rels = eh.rels;
   for (const EhSectionPiece &cie : eh.cies)
     if (cie.firstRelocation != unsigned(-1))
-      resolveReloc(eh, rels[cie.firstRelocation], false, queue);
+      resolveReloc(eh, rels[cie.firstRelocation], false, stack);
   for (const EhSectionPiece &fde : eh.fdes) {
     size_t firstRelI = fde.firstRelocation;
     if (firstRelI == (unsigned)-1)
@@ -209,7 +219,7 @@ void MarkLive<TrackWhyLive>::scanEhFrameSection(EhInputSection &eh) {
     uint64_t pieceEnd = fde.inputOff + fde.size;
     for (size_t j = firstRelI, end2 = rels.size();
          j < end2 && rels[j].offset < pieceEnd; ++j)
-      resolveReloc(eh, rels[j], true, queue);
+      resolveReloc(eh, rels[j], true, stack);
   }
 }
 
@@ -237,13 +247,14 @@ static bool isReserved(InputSection *sec) {
 
 template <bool TrackWhyLive>
 void MarkLive<TrackWhyLive>::enqueue(InputSection *sec, uint64_t offset,
-                                     Symbol *sym, LiveReason reason) {
+                                     Symbol *sym, LiveReason reason,
+                                     SmallVector<InputSection *, 0> &stack) {
   // Usually, a whole section is marked as live or dead, but in mergeable
   // (splittable) sections, each piece of data has independent liveness bit.
   // So we explicitly tell it which offset is in use.
   if (auto *ms = dyn_cast<MergeInputSection>(sec))
     markPiece(*ms, offset);
-  markSection(sec, sym, reason, queue);
+  markSection(sec, sym, reason, stack);
 }
 
 // Mark sec live. If it was dead, record the reason and push it onto stack.
@@ -342,10 +353,33 @@ void MarkLive<TrackWhyLive>::printWhyLive(Symbol *s) const {
 }
 
 template <bool TrackWhyLive>
-void MarkLive<TrackWhyLive>::markSymbol(Symbol *sym, StringRef reason) {
+void MarkLive<TrackWhyLive>::markSymbol(Symbol *sym, StringRef reason,
+                                        SmallVector<InputSection *, 0> &stack) {
   if (auto *d = dyn_cast_or_null<Defined>(sym))
     if (auto *isec = d->section)
-      enqueue(isec, d->value, sym, {std::nullopt, reason});
+      enqueue(isec, d->value, sym, {std::nullopt, reason}, stack);
+}
+
+// Calls fn(begin, end, stack) for chunks of [0, n), and appends the sections
+// that the calls push onto their stacks to queue, in the order of the chunks.
+// The chunks run in parallel, except with --why-live: the reason that is
+// recorded for an item is the first one found.
+template <bool TrackWhyLive>
+template <class Fn>
+void MarkLive<TrackWhyLive>::forEachRootChunk(size_t n, size_t chunkSize,
+                                              Fn fn) {
+  size_t numChunks = divideCeil(n, chunkSize);
+  SmallVector<SmallVector<InputSection *, 0>, 0> stacks(numChunks);
+  auto run = [&](size_t i) {
+    fn(i * chunkSize, std::min(n, (i + 1) * chunkSize), stacks[i]);
+  };
+  if (TrackWhyLive)
+    for (size_t i = 0; i != numChunks; ++i)
+      run(i);
+  else
+    parallelFor(0, numChunks, run);
+  for (SmallVector<InputSection *, 0> &stack : stacks)
+    queue.append(stack);
 }
 
 // If -r or --emit-relocs, mark symbols referenced by relocations as used so
@@ -363,21 +397,24 @@ static void markUsedSymbols(InputSection &sec) {
 // sections to set their "Live" bits.
 template <bool TrackWhyLive> void MarkLive<TrackWhyLive>::run() {
   // Add GC root symbols.
+  ArrayRef<Symbol *> syms = ctx.symtab->getSymbols();
+  auto addRootSymbols = [&](size_t begin, size_t end, auto &stack) {
+    for (Symbol *sym : syms.slice(begin, end - begin)) {
+      // For now, preserve all symbols required by the embedded unoptimized
+      // part of dynamic debugging. TODO: better support for `--gc-sections`.
+      if (sym->isDynDbgRef) {
+        markSymbol(sym, "dynamic debugging", stack);
+        sym->setFlags(USED);
+        continue;
+      }
 
-  for (Symbol *sym : ctx.symtab->getSymbols()) {
-    // For now, preserve all symbols required by the embedded unoptimized part
-    // of dynamic debugging. TODO: better support for `--gc-sections`.
-    if (sym->isDynDbgRef) {
-      markSymbol(sym, "dynamic debugging");
-      sym->setFlags(USED);
-      continue;
+      // Preserve externally-visible symbols if the symbols defined by this
+      // file can interpose other ELF file's symbols at runtime.
+      if (sym->isExported)
+        markSymbol(sym, "externally visible symbol", stack);
     }
-
-    // Preserve externally-visible symbols if the symbols defined by this
-    // file can interpose other ELF file's symbols at runtime.
-    if (sym->isExported)
-      markSymbol(sym, "externally visible symbol");
-  }
+  };
+  forEachRootChunk(syms.size(), 4096, addRootSymbols);
 
   markSymbol(ctx.symtab->find(ctx.arg.entry), "entry point");
   markSymbol(ctx.symtab->find(ctx.arg.init), "initializer function");
@@ -395,68 +432,101 @@ template <bool TrackWhyLive> void MarkLive<TrackWhyLive>::run() {
   // that point to .eh_frames. Otherwise, the garbage collector would drop
   // all of them. We also want to preserve personality routines and LSDA
   // referenced by .eh_frame sections, so we scan them for that here.
-  for (EhInputSection *eh : ctx.ehInputSections)
-    scanEhFrameSection(*eh);
+  auto scanEhFrames = [&](size_t begin, size_t end, auto &stack) {
+    for (size_t i = begin; i != end; ++i)
+      scanEhFrameSection(*ctx.ehInputSections[i], stack);
+  };
+  forEachRootChunk(ctx.ehInputSections.size(), 64, scanEhFrames);
   // See markUsedSymbols.
   bool markUsed =
       ctx.arg.copyRelocs &&
       (ctx.arg.discard != DiscardPolicy::None || ctx.arg.retainSymbols);
-  for (InputSection *sec : ctx.inputSections) {
-    if (sec->flags & SHF_GNU_RETAIN) {
-      enqueue(sec, /*offset=*/0, /*sym=*/nullptr, {std::nullopt, "retained"});
-      continue;
-    }
-    if (sec->flags & SHF_LINK_ORDER)
-      continue;
-
-    // Usually, non-SHF_ALLOC sections are not removed even if they are
-    // unreachable through relocations because reachability is not a good signal
-    // whether they are garbage or not (e.g. there is usually no section
-    // referring to a .comment section, but we want to keep it.) When a
-    // non-SHF_ALLOC section is retained, we also retain sections dependent on
-    // it.
-    //
-    // Note on SHF_LINK_ORDER: Such sections contain metadata and they
-    // have a reverse dependency on the InputSection they are linked with.
-    // We are able to garbage collect them.
-    //
-    // Note on SHF_REL{,A}: Such sections reach here only when -r
-    // or --emit-reloc were given. And they are subject of garbage
-    // collection because, if we remove a text section, we also
-    // remove its relocation section.
-    //
-    // Note on nextInSectionGroup: The ELF spec says that group sections are
-    // included or omitted as a unit. We take the interpretation that:
-    //
-    // - Group members (non-null nextInSectionGroup()) are subject to garbage
-    //   collection.
-    // - Groups members are retained or discarded as a unit.
-    if (!(sec->flags & SHF_ALLOC)) {
-      if (!isStaticRelSecType(sec->type) && !sec->nextInSectionGroup()) {
-        sec->markLive();
-        for (InputSection *isec : sec->dependentSections())
-          isec->markLive();
-        if (markUsed)
-          markUsedSymbols(*sec);
-      }
-    }
-
-    // Preserve special sections and those which are specified in linker
-    // script KEEP command.
-    if (isReserved(sec)) {
-      enqueue(sec, /*offset=*/0, /*sym=*/nullptr, {std::nullopt, "reserved"});
-    } else if (ctx.script->shouldKeep(sec)) {
+  bool hasKeep = !ctx.script->keptSections.empty();
+  auto isCNamed = [&](InputSection *sec) {
+    // As a workaround for glibc libc.a before 2.34
+    // (https://sourceware.org/PR27492), retain __libc_atexit and similar
+    // sections regardless of zStartStopGC.
+    return (!ctx.arg.zStartStopGC || sec->name().starts_with("__libc_")) &&
+           isValidCIdentifier(sec->name());
+  };
+  // shouldKeep() caches file matches and cNamedSections is a map, so neither
+  // can be used from several threads: parallel chunks leave the sections that
+  // need them in `deferred`.
+  auto addKeptOrCNamed = [&](InputSection *sec, auto &stack) {
+    if (ctx.script->shouldKeep(sec)) {
       enqueue(sec, /*offset=*/0, /*sym=*/nullptr,
-              {std::nullopt, "KEEP in linker script"});
-    } else if ((!ctx.arg.zStartStopGC || sec->name().starts_with("__libc_")) &&
-               isValidCIdentifier(sec->name())) {
-      // As a workaround for glibc libc.a before 2.34
-      // (https://sourceware.org/PR27492), retain __libc_atexit and similar
-      // sections regardless of zStartStopGC.
+              {std::nullopt, "KEEP in linker script"}, stack);
+    } else if (isCNamed(sec)) {
       cNamedSections[ctx.saver.save("__start_" + sec->name())].push_back(sec);
       cNamedSections[ctx.saver.save("__stop_" + sec->name())].push_back(sec);
     }
-  }
+  };
+  const size_t secChunk = 2048;
+  SmallVector<SmallVector<InputSection *, 0>, 0> deferred(
+      divideCeil(ctx.inputSections.size(), secChunk));
+  auto addRootSections = [&](size_t begin, size_t end, auto &stack) {
+    for (size_t i = begin; i != end; ++i) {
+      InputSection *sec = ctx.inputSections[i];
+      if (sec->flags & SHF_GNU_RETAIN) {
+        enqueue(sec, /*offset=*/0, /*sym=*/nullptr, {std::nullopt, "retained"},
+                stack);
+        continue;
+      }
+      if (sec->flags & SHF_LINK_ORDER)
+        continue;
+
+      // Usually, non-SHF_ALLOC sections are not removed even if they are
+      // unreachable through relocations because reachability is not a good
+      // signal whether they are garbage or not (e.g. there is usually no
+      // section referring to a .comment section, but we want to keep it.) When
+      // a non-SHF_ALLOC section is retained, we also retain sections dependent
+      // on it.
+      //
+      // Note on SHF_LINK_ORDER: Such sections contain metadata and they
+      // have a reverse dependency on the InputSection they are linked with.
+      // We are able to garbage collect them.
+      //
+      // Note on SHF_REL{,A}: Such sections reach here only when -r
+      // or --emit-reloc were given. And they are subject of garbage
+      // collection because, if we remove a text section, we also
+      // remove its relocation section.
+      //
+      // Note on nextInSectionGroup: The ELF spec says that group sections are
+      // included or omitted as a unit. We take the interpretation that:
+      //
+      // - Group members (non-null nextInSectionGroup()) are subject to garbage
+      //   collection.
+      // - Groups members are retained or discarded as a unit.
+      if (!(sec->flags & SHF_ALLOC)) {
+        if (!isStaticRelSecType(sec->type) && !sec->nextInSectionGroup()) {
+          // Another thread may be marking a dependent section.
+          auto markLive = [](InputSection *sec) {
+            utils::atomicRef(sec->partition)
+                .store(1, std::memory_order_relaxed);
+          };
+          markLive(sec);
+          for (InputSection *isec : sec->dependentSections())
+            markLive(isec);
+          if (markUsed)
+            markUsedSymbols(*sec);
+        }
+      }
+
+      // Preserve special sections and those which are specified in linker
+      // script KEEP command.
+      if (isReserved(sec))
+        enqueue(sec, /*offset=*/0, /*sym=*/nullptr, {std::nullopt, "reserved"},
+                stack);
+      else if (TrackWhyLive)
+        addKeptOrCNamed(sec, stack);
+      else if (hasKeep || isCNamed(sec))
+        deferred[begin / secChunk].push_back(sec);
+    }
+  };
+  forEachRootChunk(ctx.inputSections.size(), secChunk, addRootSections);
+  for (SmallVector<InputSection *, 0> &secs : deferred)
+    for (InputSection *sec : secs)
+      addKeptOrCNamed(sec, queue);
 
   if constexpr (TrackWhyLive) {
     while (!queue.empty())
