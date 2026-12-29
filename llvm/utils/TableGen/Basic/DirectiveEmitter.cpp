@@ -1276,9 +1276,14 @@ static void generateFlangClausesParser(const DirectiveLanguage &DirLang,
   std::vector<const Record *> Clauses = DirLang.getClauses();
   // Sort clauses in the reverse alphabetical order with respect to their
   // names and aliases, so that longer names are tried before shorter ones.
+  // Several clauses can have the same spelling (OMPC_Default and
+  // OMPC_DefaultVariant are both "default"): order those by record name, so
+  // that the output doesn't depend on what llvm::sort does with ties.
   std::vector<RecordWithSpelling> Names = getSpellings(Clauses);
   llvm::sort(Names, [](const auto &A, const auto &B) {
-    return A.second.Name > B.second.Name;
+    if (A.second.Name != B.second.Name)
+      return A.second.Name > B.second.Name;
+    return A.first->getName() > B.first->getName();
   });
   IfDefEmitter Scope(OS, "GEN_FLANG_CLAUSES_PARSER");
   StringRef Base = DirLang.getFlangClauseBaseClass();
