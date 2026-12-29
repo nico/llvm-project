@@ -72,7 +72,6 @@
 #include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/xxhash.h"
 #include <algorithm>
-#include <atomic>
 
 using namespace llvm;
 using namespace llvm::ELF;
@@ -87,68 +86,58 @@ public:
   void run();
 
 private:
-  void segregate(size_t begin, size_t end, uint32_t eqClassBase, bool constant);
+  // A class: positions [begin, end) of `order`.
+  struct Range {
+    uint32_t begin, end;
+  };
+  using EqualsFn = bool (ICF::*)(uint32_t, uint32_t);
+
+  bool segregate(EqualsFn eq);
 
   bool constantEq(const InputSection *a, ArrayRef<Elf_Rela> relsA,
                   const InputSection *b, ArrayRef<Elf_Rela> relsB);
 
   void hashRelocs(const InputSection &sec, ArrayRef<Elf_Rela> rels, uint64_t &h,
-                  SmallVectorImpl<uint32_t> &edges, uint32_t eqClassBase);
+                  SmallVectorImpl<uint32_t> &edges);
   ArrayRef<Elf_Rela> getRelas(const InputSection *s) const;
 
-  bool variableEq(const InputSection *a, ArrayRef<Elf_Rela> relsA,
-                  const InputSection *b, ArrayRef<Elf_Rela> relsB);
+  bool equalsConstant(uint32_t a, uint32_t b);
+  bool equalsVariable(uint32_t a, uint32_t b);
 
-  bool equalsConstant(const InputSection *a, const InputSection *b);
-  bool equalsVariable(const InputSection *a, const InputSection *b);
+  ArrayRef<uint32_t> edgesOf(uint32_t i) const {
+    ArrayRef<uint32_t> edges = chunkEdges[i / chunkSize];
+    size_t begin = i % chunkSize ? edgeEnd[i - 1] : 0;
+    return edges.slice(begin, edgeEnd[i] - begin);
+  }
 
-  size_t findBoundary(size_t begin, size_t end);
-
-  void forEachClassRange(size_t begin, size_t end,
-                         llvm::function_ref<void(size_t, size_t)> fn);
-
-  void parallelForEachClass(llvm::function_ref<void(size_t, size_t)> fn);
+  static constexpr size_t chunkSize = 1024;
 
   Ctx &ctx;
+  // The candidates, in input order. A candidate's eqClass[0] is eqClassBase +
+  // its index here; any other section in ctx.inputSections has a unique
+  // eqClass[0] below eqClassBase.
   SmallVector<InputSection *, 0> sections;
+  uint32_t eqClassBase = 0;
 
   // Relocations of sections whose tables are not ELF64LE RELA read in place,
   // decoded once by run() for the many comparisons.
   DenseMap<const InputSection *, ArrayRef<Elf_Rela>> decodedRelas;
   SmallVector<SmallVector<Elf_Rela, 0>, 0> decodedStorage;
 
-  // We repeat the main loop while `Repeat` is true.
-  std::atomic<bool> repeat;
+  // An edge is a relocation that refers to a candidate, recorded as the
+  // target's index. Each chunk of candidates has one buffer for the edges of
+  // its sections; edgeEnd[i] is where the edges of candidate i end in it.
+  SmallVector<SmallVector<uint32_t, 0>, 0> chunkEdges;
+  SmallVector<uint32_t, 0> edgeEnd;
 
-  // The main loop counter.
-  int cnt = 0;
-
-  // We have two locations for equivalence classes. On the first iteration
-  // of the main loop, Class[0] has a valid value, and Class[1] contains
-  // garbage. We read equivalence classes from slot 0 and write to slot 1.
-  // So, Class[0] represents the current class, and Class[1] represents
-  // the next class. On each iteration, we switch their roles and use them
-  // alternately.
-  //
-  // Why are we doing this? Recall that other threads may be working on
-  // other equivalence classes in parallel. They may read sections that we
-  // are updating. We cannot update equivalence classes in place because
-  // it breaks the invariance that all possibly-identical sections must be
-  // in the same equivalence class at any moment. In other words, the for
-  // loop to update equivalence classes is not atomic, and that is
-  // observable from other threads. By writing new classes to other
-  // places, we can keep the invariance.
-  //
-  // Below, `Current` has the index of the current class, and `Next` has
-  // the index of the next class. If threading is enabled, they are either
-  // (0, 1) or (1, 0).
-  //
-  // Note on single-thread: if that's the case, they are always (0, 0)
-  // because we can safely read the next class without worrying about race
-  // conditions. Using the same location makes this algorithm converge
-  // faster because it uses results of the same iteration earlier.
-  int current = 0;
-  int next = 0;
+  // The candidates, each equivalence class consecutive and in input order.
+  SmallVector<uint32_t, 0> order;
+  // Per candidate: its class, which is the position in `order` of the class's
+  // first member.
+  SmallVector<uint32_t, 0> classes;
+  // The classes with more than one member. A class with one member cannot
+  // split and is never looked at again.
+  SmallVector<Range, 0> ranges;
 };
 } // namespace
 
@@ -186,44 +175,6 @@ static bool isEligible(InputSection *s) {
     return false;
 
   return true;
-}
-
-// Split an equivalence class into smaller classes.
-void ICF::segregate(size_t begin, size_t end, uint32_t eqClassBase,
-                    bool constant) {
-  // This loop rearranges sections in [Begin, End) so that all sections
-  // that are equal in terms of equals{Constant,Variable} are contiguous
-  // in [Begin, End).
-  //
-  // The algorithm is quadratic in the worst case, but that is not an
-  // issue in practice because the number of the distinct sections in
-  // each range is usually very small.
-
-  while (begin < end) {
-    // Divide [Begin, End) into two. Let Mid be the start index of the
-    // second group.
-    auto bound =
-        std::stable_partition(sections.begin() + begin + 1,
-                              sections.begin() + end, [&](InputSection *s) {
-                                if (constant)
-                                  return equalsConstant(sections[begin], s);
-                                return equalsVariable(sections[begin], s);
-                              });
-    size_t mid = bound - sections.begin();
-
-    // Now we split [Begin, End) into [Begin, Mid) and [Mid, End) by
-    // updating the sections in [Begin, Mid). We use Mid as the basis for
-    // the equivalence class ID because every group ends with a unique index.
-    // Add this to eqClassBase to avoid equality with unique IDs.
-    for (size_t i = begin; i < mid; ++i)
-      sections[i]->eqClass[next] = eqClassBase + mid;
-
-    // If we created a group, we need to iterate the main loop again.
-    if (mid != end)
-      repeat = true;
-
-    begin = mid;
-  }
 }
 
 // Propagation mixes a self-referencing section's hash with itself, so mix(h, h)
@@ -285,11 +236,19 @@ bool ICF::constantEq(const InputSection *secA, ArrayRef<Elf_Rela> ra,
       return false;
 
     // Relocations referring to direct sections are constant-equal if their
-    // section offsets are equal.
+    // section offsets are equal and the sections can be equal: two candidates
+    // can (equalsVariable() compares their classes), any other section is
+    // only equal to itself, and one without a class to nothing.
     if (da->section->isDirectToOS()) {
-      if (da->value + addA == db->value + addB)
+      if (da->value + addA != db->value + addB)
+        return false;
+      uint32_t classA = da->section->eqClass[0];
+      uint32_t classB = db->section->eqClass[0];
+      if (classA >= eqClassBase && classB >= eqClassBase)
         continue;
-      return false;
+      if (classA != classB || classA == 0)
+        return false;
+      continue;
     }
 
     // Relocations referring to MergeInputSections are constant-equal if their
@@ -312,8 +271,7 @@ bool ICF::constantEq(const InputSection *secA, ArrayRef<Elf_Rela> ra,
 // Hash what constantEq compares, plus the class of a non-candidate target,
 // which never changes. Candidate targets are recorded as edges instead.
 void ICF::hashRelocs(const InputSection &sec, ArrayRef<Elf_Rela> rels,
-                     uint64_t &h, SmallVectorImpl<uint32_t> &edges,
-                     uint32_t eqClassBase) {
+                     uint64_t &h, SmallVectorImpl<uint32_t> &edges) {
   for (const Elf_Rela &rel : rels) {
     h = mix(h, rel.r_offset);
     h = mix(h, rel.getType(ctx.arg.isMips64EL));
@@ -350,8 +308,9 @@ ArrayRef<Elf_Rela> ICF::getRelas(const InputSection *s) const {
 }
 
 // Compare "non-moving" part of two InputSections, namely everything
-// except relocation targets.
-bool ICF::equalsConstant(const InputSection *a, const InputSection *b) {
+// except the classes of the candidates that their relocations refer to.
+bool ICF::equalsConstant(uint32_t ia, uint32_t ib) {
+  const InputSection *a = sections[ia], *b = sections[ib];
   if (a->flags != b->flags || a->content() != b->content())
     return false;
 
@@ -368,100 +327,68 @@ bool ICF::equalsConstant(const InputSection *a, const InputSection *b) {
   return constantEq(a, ra, b, rb);
 }
 
-// Compare two lists of relocations. Returns true if all pairs of
-// relocations point to the same section in terms of ICF.
-bool ICF::variableEq(const InputSection *secA, ArrayRef<Elf_Rela> ra,
-                     const InputSection *secB, ArrayRef<Elf_Rela> rb) {
-  assert(ra.size() == rb.size());
-
-  auto rai = ra.begin(), rae = ra.end(), rbi = rb.begin();
-  for (; rai != rae; ++rai, ++rbi) {
-    // The two sections must be identical.
-    Symbol &sa = secA->file->getRelocTargetSym(*rai);
-    Symbol &sb = secB->file->getRelocTargetSym(*rbi);
-    if (&sa == &sb)
-      continue;
-
-    auto *da = cast<Defined>(&sa);
-    auto *db = cast<Defined>(&sb);
-
-    // constantEq has dealt with absolute symbols and merge sections. For direct
-    // sections, it has checked everything except the equivalence class.
-    InputSection *x = da->section, *y = db->section;
-    if (!x || !x->isDirectToOS())
-      continue;
-
-    // Sections that are in the special equivalence class 0, can never be the
-    // same in terms of the equivalence class.
-    if (x->eqClass[current] == 0)
-      return false;
-    if (x->eqClass[current] != y->eqClass[current])
-      return false;
-  }
-
-  return true;
+// Compare "moving" part of two InputSections that are equal in terms of
+// equalsConstant(): the classes of the candidates that their relocations
+// refer to. Their edges are then the same relocations.
+bool ICF::equalsVariable(uint32_t a, uint32_t b) {
+  ArrayRef<uint32_t> ea = edgesOf(a), eb = edgesOf(b);
+  assert(ea.size() == eb.size());
+  return std::equal(
+      ea.begin(), ea.end(), eb.begin(),
+      [&](uint32_t x, uint32_t y) { return classes[x] == classes[y]; });
 }
 
-// Compare "moving" part of two InputSections, namely relocation targets.
-bool ICF::equalsVariable(const InputSection *a, const InputSection *b) {
-  return variableEq(a, getRelas(a), b, getRelas(b));
-}
-
-size_t ICF::findBoundary(size_t begin, size_t end) {
-  uint32_t eqClass = sections[begin]->eqClass[current];
-  for (size_t i = begin + 1; i < end; ++i)
-    if (eqClass != sections[i]->eqClass[current])
-      return i;
-  return end;
-}
-
-// Sections in the same equivalence class are contiguous in Sections
-// vector. Therefore, Sections vector can be considered as contiguous
-// groups of sections, grouped by the class.
-//
-// This function calls Fn on every group within [Begin, End).
-void ICF::forEachClassRange(size_t begin, size_t end,
-                            llvm::function_ref<void(size_t, size_t)> fn) {
-  while (begin < end) {
-    size_t mid = findBoundary(begin, end);
-    fn(begin, mid);
-    begin = mid;
-  }
-}
-
-// Call Fn on each equivalence class.
-
-void ICF::parallelForEachClass(llvm::function_ref<void(size_t, size_t)> fn) {
-  // If threading is disabled or the number of sections are
-  // too small to use threading, call Fn sequentially.
-  if (parallel::strategy.ThreadsRequested == 1 || sections.size() < 1024) {
-    forEachClassRange(0, sections.size(), fn);
-    ++cnt;
-    return;
-  }
-
-  current = cnt % 2;
-  next = (cnt + 1) % 2;
-
-  // Shard into non-overlapping intervals, and call Fn in parallel.
-  // The sharding must be completed before any calls to Fn are made
-  // so that Fn can modify the Chunks in its shard without causing data
-  // races.
-  const size_t numShards = 256;
-  size_t step = sections.size() / numShards;
-  size_t boundaries[numShards + 1];
-  boundaries[0] = 0;
-  boundaries[numShards] = sections.size();
-
-  parallelFor(1, numShards, [&](size_t i) {
-    boundaries[i] = findBoundary((i - 1) * step, sections.size());
+// Split every class in `ranges` into the classes of `eq`, each in the order it
+// had: the members equal to the first one, then the same for the rest. Returns
+// true if a class was split.
+bool ICF::segregate(EqualsFn eq) {
+  constexpr size_t rangesPerTask = 256;
+  struct Task {
+    // What the task's classes became: those with more than one member, and
+    // those that no longer start where their old class started.
+    SmallVector<Range, 0> ranges, moved;
+  };
+  size_t numTasks = divideCeil(ranges.size(), rangesPerTask);
+  SmallVector<Task, 0> tasks(numTasks);
+  parallelFor(0, numTasks, [&](size_t t) {
+    SmallVector<uint32_t, 0> rest;
+    for (Range r :
+         ArrayRef(ranges).slice(t * rangesPerTask).take_front(rangesPerTask)) {
+      // This is quadratic in the worst case, but the number of distinct
+      // sections in a class is usually very small.
+      for (uint32_t oldBegin = r.begin; r.begin != r.end;) {
+        uint32_t first = order[r.begin], mid = r.begin + 1;
+        rest.clear();
+        for (uint32_t i = mid; i != r.end; ++i) {
+          if ((this->*eq)(first, order[i]))
+            order[mid++] = order[i];
+          else
+            rest.push_back(order[i]);
+        }
+        llvm::copy(rest, order.begin() + mid);
+        if (mid - r.begin > 1)
+          tasks[t].ranges.push_back({r.begin, mid});
+        if (r.begin != oldBegin)
+          tasks[t].moved.push_back({r.begin, mid});
+        r.begin = mid;
+      }
+    }
   });
-
-  parallelFor(1, numShards + 1, [&](size_t i) {
-    if (boundaries[i - 1] < boundaries[i])
-      forEachClassRange(boundaries[i - 1], boundaries[i], fn);
+  // Other threads read `classes` in the loop above, so the new classes are
+  // only written now: every comparison of a pass sees the classes of the
+  // previous one, whatever the threads do.
+  parallelFor(0, numTasks, [&](size_t t) {
+    for (Range r : tasks[t].moved)
+      for (uint32_t i = r.begin; i != r.end; ++i)
+        classes[order[i]] = r.begin;
   });
-  ++cnt;
+  ranges.clear();
+  bool split = false;
+  for (Task &t : tasks) {
+    ranges.append(t.ranges.begin(), t.ranges.end());
+    split |= !t.moved.empty();
+  }
+  return split;
 }
 
 // The main function of ICF.
@@ -479,14 +406,13 @@ void ICF::run() {
   // Assign a temporary class ID (eqClassBase) to eligible sections and assign
   // unique IDs to ineligible sections. Use eqClassBase as the base for class
   // IDs. Each ineligible section belongs to an equivalence class of its own.
-  constexpr size_t chunkSize = 1024;
   ArrayRef<InputSection *> inputs = ctx.inputSections;
   size_t numInputChunks = divideCeil(inputs.size(), chunkSize);
   auto chunkRange = [&](size_t c, size_t total) {
     auto begin = c * chunkSize;
     return std::make_pair(begin, std::min(begin + chunkSize, total));
   };
-  uint32_t eqClassBase = inputs.size() + 1;
+  eqClassBase = inputs.size() + 1;
   SmallVector<uint32_t, 0> firstIdx(numInputChunks);
   parallelFor(0, numInputChunks, [&](size_t c) {
     auto [begin, end] = chunkRange(c, inputs.size());
@@ -528,13 +454,11 @@ void ICF::run() {
     }
   });
 
-  // Hash sections in chunks. An edge is a relocation to a candidate, recorded
-  // as the target's index. Each chunk appends its sections' edges to its own
-  // buffer; edgeEnd[i] is where section i's edges end within that buffer.
+  // Hash sections in chunks, recording the edges.
   size_t numChunks = divideCeil(numSections, chunkSize);
   SmallVector<uint64_t, 0> hashes(numSections, llvm::for_overwrite);
-  SmallVector<uint32_t, 0> edgeEnd(numSections, llvm::for_overwrite);
-  SmallVector<SmallVector<uint32_t, 0>, 0> chunkEdges(numChunks);
+  edgeEnd.resize_for_overwrite(numSections);
+  chunkEdges.resize(numChunks);
   SmallVector<
       SmallVector<std::pair<const InputSection *, SmallVector<Elf_Rela, 0>>, 0>,
       0>
@@ -547,7 +471,7 @@ void ICF::run() {
       uint64_t h = xxh3_64bits(s->content());
       SmallVector<Elf_Rela, 0> storage;
       ArrayRef<Elf_Rela> rels = s->relas(storage);
-      hashRelocs(*s, rels, h, edges, eqClassBase);
+      hashRelocs(*s, rels, h, edges);
       if (!storage.empty())
         chunkDecoded[c].emplace_back(s, std::move(storage));
       hashes[i] = h;
@@ -578,46 +502,60 @@ void ICF::run() {
     std::swap(hashes, nextHashes);
   }
 
-  // Order sections so that those in the same equivalence class are consecutive.
+  // Order the candidates by (hash, index), so that those with the same hash
+  // are consecutive and in input order. They make the initial classes.
   SmallVector<uint64_t, 0> keys(numSections, llvm::for_overwrite);
   parallelFor(0, numSections, [&](size_t i) {
     // mix()'s low bits depend only on the inputs' low bits. Fold the high half.
     uint32_t h = hashes[i] ^ hashes[i] >> 32;
-    sections[i]->eqClass[0] = h;
     keys[i] = uint64_t(h) << 32 | i;
   });
   parallelSort(keys.begin(), keys.end());
-  SmallVector<InputSection *, 0> sorted(numSections, llvm::for_overwrite);
-  parallelFor(0, numSections,
-              [&](size_t i) { sorted[i] = sections[uint32_t(keys[i])]; });
-  sections = std::move(sorted);
-
-  // Compare static contents and assign unique equivalence class IDs for each
-  // static content. Use a base offset for these IDs to ensure no overlap with
-  // the unique IDs already assigned.
-  parallelForEachClass([&](size_t begin, size_t end) {
-    segregate(begin, end, eqClassBase, true);
+  // No class spans two values of the hash's top byte, so the classes can be
+  // formed for each value in parallel.
+  constexpr size_t numBuckets = 256;
+  order.resize_for_overwrite(numSections);
+  classes.resize_for_overwrite(numSections);
+  SmallVector<Range, 0> bucketRanges[numBuckets];
+  parallelFor(0, numBuckets, [&](size_t b) {
+    auto bound = [&](uint64_t bucket) -> uint32_t {
+      return bucket == numBuckets
+                 ? numSections
+                 : llvm::lower_bound(keys, bucket << 56) - keys.begin();
+    };
+    for (uint32_t i = bound(b), end = bound(b + 1), j; i != end; i = j) {
+      for (j = i; j != end && keys[j] >> 32 == keys[i] >> 32; ++j) {
+        order[j] = uint32_t(keys[j]);
+        classes[order[j]] = i;
+      }
+      if (j - i > 1)
+        bucketRanges[b].push_back({i, j});
+    }
   });
+  for (SmallVector<Range, 0> &v : bucketRanges)
+    ranges.append(v.begin(), v.end());
 
-  // Split groups by comparing relocations until convergence is obtained.
-  do {
-    repeat = false;
-    parallelForEachClass([&](size_t begin, size_t end) {
-      segregate(begin, end, eqClassBase, false);
-    });
-  } while (repeat);
+  // Split the classes by comparing static contents, and then by comparing the
+  // classes of relocation targets until convergence is obtained: a split may
+  // make two relocations that referred to one class refer to two.
+  segregate(&ICF::equalsConstant);
+  int cnt = 2;
+  while (segregate(&ICF::equalsVariable))
+    ++cnt;
 
   Log(ctx) << "ICF needed " << cnt << " iterations";
 
   // Merge sections by the equivalence class.
-  parallelForEachClass([&](size_t begin, size_t end) {
-    for (size_t i = begin + 1; i < end; ++i) {
-      sections[begin]->replace(sections[i]);
+  parallelFor(0, ranges.size(), [&](size_t i) {
+    InputSection *kept = sections[order[ranges[i].begin]];
+    for (uint32_t j = ranges[i].begin + 1; j != ranges[i].end; ++j) {
+      InputSection *s = sections[order[j]];
+      kept->replace(s);
 
       // At this point we know sections merged are fully identical and hence
       // we want to remove duplicate implicit dependencies such as link order
       // and relocation sections.
-      for (InputSection *isec : sections[i]->dependentSections())
+      for (InputSection *isec : s->dependentSections())
         isec->markDead();
     }
   });
